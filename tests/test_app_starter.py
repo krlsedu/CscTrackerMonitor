@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import os
 import tempfile
 import unittest
@@ -55,6 +56,54 @@ class TestAppStarter(unittest.TestCase):
                         timeout=2, exit_process=False
                     )
                     self.assertFalse(runtime["started"])
+
+    def test_stats_endpoint_returns_sqlite_summary(self):
+        client = app_module.app.test_client()
+
+        # Before background services start, /stats still returns 200 with empty stats
+        empty_resp = client.get("/stats")
+        self.assertEqual(empty_resp.status_code, 200)
+        empty_data = empty_resp.get_json()
+        self.assertEqual(empty_data["status"], "UP")
+        self.assertEqual(empty_data["top_errors"], [])
+        self.assertEqual(empty_data["slowest_endpoints"], [])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = MonitorConfig(db_path=os.path.join(tmpdir, "monitor.db"))
+            fake_docker = MagicMock()
+            fake_docker.containers.list.return_value = []
+            fake_docker.events.return_value = iter([])
+
+            with patch.object(app_module.TelegramBot, "start"):
+                runtime = app_module.start_background_services(
+                    config=cfg, docker_client=fake_docker
+                )
+                try:
+                    storage = runtime["storage"]
+                    now = datetime.now(timezone.utc)
+                    storage.record_log(now, "Bff", "bff-1", "ERROR")
+                    storage.record_http(
+                        now, "Bff", HttpMetric("GET", "/orders/:id", 500, 0.85)
+                    )
+                    storage.record_error("fp:stat123", "Bff", "ERROR", now, "DB timeout")
+
+                    resp = client.get("/stats?hours=24&app=Bff&limit=5")
+                    self.assertEqual(resp.status_code, 200)
+                    payload = resp.get_json()
+                    self.assertEqual(payload["hours"], 24)
+                    self.assertEqual(payload["app_filter"], "Bff")
+                    self.assertEqual(payload["summary"]["levels"].get("ERROR"), 1)
+                    self.assertEqual(len(payload["top_errors"]), 1)
+                    self.assertEqual(payload["top_errors"][0]["fingerprint"], "fp:stat123")
+                    self.assertEqual(len(payload["slowest_endpoints"]), 1)
+                    self.assertAlmostEqual(
+                        payload["slowest_endpoints"][0]["avg_seconds"], 0.85
+                    )
+                    self.assertEqual(payload["active_rules"], [])
+                finally:
+                    app_module.starter.get_graceful_shutdown().wait_for_drain(
+                        timeout=2, exit_process=False
+                    )
 
 
 if __name__ == "__main__":

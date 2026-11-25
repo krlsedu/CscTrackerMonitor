@@ -5,7 +5,7 @@ import time
 from typing import Optional
 
 from csctracker_py_core.starter import Starter
-from flask import jsonify
+from flask import jsonify, request
 from prometheus_client import REGISTRY
 
 from monitor.ai_provider import build_ai_provider
@@ -37,11 +37,76 @@ _runtime = {
 }
 
 
+def _bounded_int_arg(name: str, default: int, minimum: int, maximum: int) -> int:
+    raw = request.args.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        return default
+    return max(minimum, min(maximum, value))
+
+
 @app.route("/health", methods=["GET"])
 def health_check():
     watcher = _runtime.get("watcher")
     count = watcher.get_monitored_count() if watcher is not None else 0
     return jsonify({"status": "UP", "monitored_containers": count}), 200
+
+
+@app.route("/stats", methods=["GET"])
+def get_stats():
+    hours = _bounded_int_arg("hours", default=24, minimum=1, maximum=720)
+    limit = _bounded_int_arg("limit", default=10, minimum=1, maximum=100)
+    raw_app = request.args.get("app")
+    app_filter = raw_app.strip() if isinstance(raw_app, str) and raw_app.strip() else None
+
+    watcher = _runtime.get("watcher")
+    storage = _runtime.get("storage")
+    count = watcher.get_monitored_count() if watcher is not None else 0
+
+    if storage is None:
+        return (
+            jsonify(
+                {
+                    "status": "UP",
+                    "monitored_containers": count,
+                    "hours": hours,
+                    "app_filter": app_filter,
+                    "summary": {
+                        "hours": hours,
+                        "levels": {},
+                        "top_apps": [],
+                        "docker_events": [],
+                    },
+                    "top_errors": [],
+                    "slowest_endpoints": [],
+                    "active_rules": [],
+                }
+            ),
+            200,
+        )
+
+    return (
+        jsonify(
+            {
+                "status": "UP",
+                "monitored_containers": count,
+                "hours": hours,
+                "app_filter": app_filter,
+                "summary": storage.get_status_summary(hours=hours),
+                "top_errors": storage.get_top_errors(
+                    hours=hours, app_name=app_filter, limit=limit
+                ),
+                "slowest_endpoints": storage.get_slowest_endpoints(
+                    hours=hours, app_name=app_filter, limit=limit
+                ),
+                "active_rules": storage.list_active_rules(),
+            }
+        ),
+        200,
+    )
 
 
 def start_background_services(
