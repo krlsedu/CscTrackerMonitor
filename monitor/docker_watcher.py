@@ -66,6 +66,7 @@ def should_monitor_container(
     self_ids: Set[str],
     opt_out_label: str = "logmonitor.enabled",
     exclude_patterns: Tuple[str, ...] = (),
+    is_local: bool = True,
 ) -> bool:
     cid = (container_id or "").strip()
     if cid and (cid in self_ids or cid[:12] in self_ids):
@@ -83,7 +84,7 @@ def should_monitor_container(
 
     clean_name = (container_name or "").lstrip("/").strip().lower()
     svc_name = resolve_container_service_name(clean_name, lbls).lower()
-    if clean_name in {"csctracker-monitor"}:
+    if is_local and clean_name in {"csctracker-monitor"}:
         return False
 
     for pattern in exclude_patterns:
@@ -133,7 +134,7 @@ def detect_self_container_ids() -> Set[str]:
 
 
 class DockerWatcher:
-    """Streams logs and lifecycle events from Docker containers via docker.sock."""
+    """Streams logs and lifecycle events from a Docker host via socket/TCP."""
 
     def __init__(
         self,
@@ -143,6 +144,9 @@ class DockerWatcher:
         alert_engine: AlertEngine,
         docker_client=None,
         boot_ts: Optional[datetime] = None,
+        host_name: str = "",
+        docker_url: str = "",
+        is_local: bool = True,
     ):
         self.config = config
         self.storage = storage
@@ -150,14 +154,23 @@ class DockerWatcher:
         self.alert_engine = alert_engine
         self._external_client = docker_client
         self._client = docker_client
+        self.host_name = (host_name or config.host_name or "VPS").strip()
+        self.docker_url = (docker_url or config.docker_socket_url).strip()
+        self.is_local = is_local
         self.boot_ts = boot_ts or datetime.now(timezone.utc)
         if self.boot_ts.tzinfo is None:
             self.boot_ts = self.boot_ts.replace(tzinfo=timezone.utc)
 
-        self.self_ids = detect_self_container_ids()
+        self.self_ids = detect_self_container_ids() if is_local else set()
         self.multiline = MultilineBuffer(timeout_ms=config.multiline_timeout_ms)
         self._multiline_lock = threading.Lock()
         self._workers_lock = threading.Lock()
+        self._host_lock = threading.Lock()
+        self._online: bool = True
+        self._offline_since_mono: Optional[float] = None
+        self._offline_alerted: bool = False
+        self._last_error: str = ""
+        self._last_seen_utc: Optional[datetime] = None
         self._stop_event = threading.Event()
         self._workers: Dict[str, Tuple[threading.Event, threading.Thread]] = {}
         self._container_app_map: Dict[str, str] = {}
@@ -167,32 +180,134 @@ class DockerWatcher:
 
     def _get_client(self):
         if self._client is None:
-            self._client = docker.DockerClient(base_url=self.config.docker_socket_url)
+            kwargs = {"base_url": self.docker_url}
+            if not self.is_local:
+                kwargs["timeout"] = self.config.remote_docker_timeout
+            self._client = docker.DockerClient(**kwargs)
         return self._client
+
+    def _mark_host_online(
+        self,
+        now_mono: Optional[float] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> None:
+        now = now_utc or datetime.now(timezone.utc)
+        was_alerted = False
+        with self._host_lock:
+            was_alerted = self._offline_alerted
+            self._online = True
+            self._offline_since_mono = None
+            self._offline_alerted = False
+            self._last_error = ""
+            self._last_seen_utc = now
+        self.metrics.set_host_up(self.host_name, True)
+        if was_alerted:
+            self.alert_engine.handle_anomaly_alert(
+                app_name="DockerHost",
+                service_name=self.host_name,
+                anomaly_type="host_recovered",
+                title="🟢 HOST RECONECTADO",
+                fingerprint=compute_docker_event_fingerprint(
+                    "host_recovered", self.host_name.lower()
+                ),
+                summary_text=f"Conectividade com o host {self.host_name} ({self.docker_url}) restabelecida.",
+                level="INFO",
+                now_mono=now_mono,
+                now_utc=now,
+                host_name=self.host_name,
+            )
+
+    def _mark_host_offline(
+        self,
+        err_msg: str,
+        now_mono: Optional[float] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> None:
+        mono = time.monotonic() if now_mono is None else now_mono
+        now = now_utc or datetime.now(timezone.utc)
+        should_alert = False
+        with self._host_lock:
+            self._online = False
+            self._last_error = err_msg[:200]
+            if self._offline_since_mono is None:
+                self._offline_since_mono = mono
+            elapsed = mono - self._offline_since_mono
+            if (
+                not self._offline_alerted
+                and elapsed >= self.config.host_offline_minutes * 60.0
+            ):
+                self._offline_alerted = True
+                should_alert = True
+        self.metrics.set_host_up(self.host_name, False)
+        if should_alert:
+            self.alert_engine.handle_anomaly_alert(
+                app_name="DockerHost",
+                service_name=self.host_name,
+                anomaly_type="host_offline",
+                title="🔴 HOST OFFLINE",
+                fingerprint=compute_docker_event_fingerprint(
+                    "host_offline", self.host_name.lower()
+                ),
+                summary_text=(
+                    f"Host {self.host_name} ({self.docker_url}) inacessível há >= "
+                    f"{self.config.host_offline_minutes}m: {err_msg[:200]}"
+                ),
+                level="CRITICAL",
+                now_mono=mono,
+                now_utc=now,
+                host_name=self.host_name,
+            )
+
+    def get_host_status(self) -> dict:
+        with self._host_lock:
+            online = self._online
+            last_err = self._last_error
+            last_seen = (
+                self._last_seen_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+                if self._last_seen_utc is not None
+                else None
+            )
+        return {
+            "host_name": self.host_name,
+            "url": self.docker_url,
+            "is_local": self.is_local,
+            "online": online,
+            "monitored_containers": self.get_monitored_count(),
+            "last_seen": last_seen,
+            "last_error": last_err,
+        }
 
     def get_monitored_count(self) -> int:
         with self._workers_lock:
             return len(self._workers)
 
     def get_monitored_containers_info(self) -> List[dict]:
+        with self._host_lock:
+            online = self._online
         with self._workers_lock:
-            return [dict(meta) for meta in self._container_meta.values()]
+            items = []
+            for meta in self._container_meta.values():
+                copy_meta = dict(meta)
+                copy_meta["host_online"] = online
+                items.append(copy_meta)
+            return items
 
     def start(self) -> None:
         self._stop_event.clear()
+        self.metrics.set_monitored_containers(0, host=self.host_name)
         self._discover_existing_containers()
 
         self._events_thread = threading.Thread(
             target=self._run_events_loop,
             daemon=True,
-            name="docker-events-watcher",
+            name=f"docker-events-{self.host_name[:16]}",
         )
         self._events_thread.start()
 
         self._flush_thread = threading.Thread(
             target=self._run_multiline_flusher,
             daemon=True,
-            name="multiline-flusher",
+            name=f"multiline-flusher-{self.host_name[:12]}",
         )
         self._flush_thread.start()
 
@@ -202,7 +317,7 @@ class DockerWatcher:
             workers = list(self._workers.items())
             self._workers.clear()
             self._container_meta.clear()
-            self.metrics.set_monitored_containers(0)
+            self.metrics.set_monitored_containers(0, host=self.host_name)
 
         for cid, (stop_ev, thread) in workers:
             stop_ev.set()
@@ -225,15 +340,18 @@ class DockerWatcher:
                 pass
             self._client = None
 
-    def _discover_existing_containers(self) -> None:
+    def _discover_existing_containers(self, from_boot: bool = True) -> bool:
         try:
             containers = self._get_client().containers.list()
         except Exception as exc:
-            _stderr(f"Falha ao listar containers no boot: {exc}")
-            return
+            _stderr(f"Falha ao listar containers no host {self.host_name}: {exc}")
+            self._mark_host_offline(str(exc))
+            return False
 
+        self._mark_host_online()
         for container in containers:
-            self._attach_container(container, from_boot=True)
+            self._attach_container(container, from_boot=from_boot)
+        return True
 
     def _attach_container(self, container, from_boot: bool = False) -> None:
         cid = getattr(container, "id", "")
@@ -249,6 +367,7 @@ class DockerWatcher:
             self_ids=self.self_ids,
             opt_out_label=self.config.opt_out_label,
             exclude_patterns=self.config.exclude_containers,
+            is_local=self.is_local,
         ):
             return
 
@@ -275,11 +394,12 @@ class DockerWatcher:
                 target=self._watch_container_logs,
                 args=(container, cid, cname, default_app, from_boot, c_stop),
                 daemon=True,
-                name=f"log-stream-{cname[:24]}",
+                name=f"log-{self.host_name[:8]}-{cname[:16]}",
             )
             self._workers[cid] = (c_stop, t)
             self._container_app_map[cid] = default_app
             self._container_meta[cid] = {
+                "host_name": self.host_name,
                 "container_id": cid,
                 "container_name": cname,
                 "service_name": default_app,
@@ -289,14 +409,14 @@ class DockerWatcher:
                 "watch_silence": watch_silence,
                 "silence_minutes": silence_minutes,
             }
-            self.metrics.set_monitored_containers(len(self._workers))
+            self.metrics.set_monitored_containers(len(self._workers), host=self.host_name)
             t.start()
 
     def _detach_container(self, cid: str) -> None:
         with self._workers_lock:
             item = self._workers.pop(cid, None)
             self._container_meta.pop(cid, None)
-            self.metrics.set_monitored_containers(len(self._workers))
+            self.metrics.set_monitored_containers(len(self._workers), host=self.host_name)
         if item is not None:
             stop_ev, _ = item
             stop_ev.set()
@@ -304,7 +424,7 @@ class DockerWatcher:
     def _resolve_since_and_checkpoint(
         self, cid: str, from_boot: bool
     ) -> Tuple[int, int]:
-        checkpoint_ns = self.storage.get_checkpoint(cid) or 0
+        checkpoint_ns = self.storage.get_checkpoint(cid, host_name=self.host_name) or 0
         if from_boot and checkpoint_ns > 0 and self.config.max_backfill_hours > 0:
             min_ts = self.boot_ts - timedelta(hours=self.config.max_backfill_hours)
             min_ns = int(min_ts.timestamp() * 1_000_000_000)
@@ -347,7 +467,7 @@ class DockerWatcher:
             with self._workers_lock:
                 self._workers.pop(cid, None)
                 self._container_meta.pop(cid, None)
-                self.metrics.set_monitored_containers(len(self._workers))
+                self.metrics.set_monitored_containers(len(self._workers), host=self.host_name)
 
     def consume_container_stream(
         self,
@@ -445,14 +565,14 @@ class DockerWatcher:
     def _process_consolidated_event(self, cid: str, ev: ParsedLogEvent) -> None:
         svc = ev.service_name or ev.app_name
         self.storage.record_log(
-            ev.ts, ev.app_name, ev.container_name, ev.level, service_name=svc
+            ev.ts, ev.app_name, ev.container_name, ev.level, service_name=svc, host_name=self.host_name
         )
         self.storage.update_checkpoint(
-            cid, ev.container_name, ev.app_name, ev.ts_ns, service_name=svc
+            cid, ev.container_name, ev.app_name, ev.ts_ns, service_name=svc, host_name=self.host_name
         )
         if ev.http_metric is not None:
             self.storage.record_http(
-                ev.ts, ev.app_name, ev.http_metric, service_name=svc
+                ev.ts, ev.app_name, ev.http_metric, service_name=svc, host_name=self.host_name
             )
 
         is_error = ev.level in {"ERROR", "CRITICAL"}
@@ -468,6 +588,7 @@ class DockerWatcher:
                 ts=ev.ts,
                 sample=sanitized_sample,
                 service_name=svc,
+                host_name=self.host_name,
             )
 
         # Real-time Prometheus counters/histograms and Telegram alerts apply only from boot_ts onward
@@ -475,10 +596,10 @@ class DockerWatcher:
             return
 
         self.metrics.record_log(
-            ev.app_name, ev.container_name, ev.level, service=svc
+            ev.app_name, ev.container_name, ev.level, service=svc, host=self.host_name
         )
         if ev.http_metric is not None:
-            self.metrics.record_http(ev.app_name, ev.http_metric, service=svc)
+            self.metrics.record_http(ev.app_name, ev.http_metric, service=svc, host=self.host_name)
 
         if is_error:
             self.alert_engine.handle_alert(
@@ -488,6 +609,7 @@ class DockerWatcher:
                 level=ev.level,
                 raw_message=sanitized_sample,
                 service_name=svc,
+                host_name=self.host_name,
             )
 
     def _run_multiline_flusher(self) -> None:
@@ -509,14 +631,24 @@ class DockerWatcher:
 
     def _run_events_loop(self) -> None:
         since_ts = int(self.boot_ts.timestamp())
+        backoff = 5.0
+        first_iter = True
         while not self._stop_event.is_set():
             try:
+                if not first_iter:
+                    if not self._discover_existing_containers(from_boot=True):
+                        self._stop_event.wait(backoff)
+                        backoff = min(30.0, backoff * 2.0)
+                        continue
+                first_iter = False
                 client = self._get_client()
                 events = client.events(
                     since=since_ts,
                     decode=True,
                     filters={"type": "container"},
                 )
+                self._mark_host_online()
+                backoff = 5.0
                 for event in events:
                     if self._stop_event.is_set():
                         break
@@ -526,8 +658,16 @@ class DockerWatcher:
                         since_ts = int(ev_time)
             except Exception as exc:
                 if not self._stop_event.is_set():
-                    _stderr(f"Reconectando listener de eventos Docker: {exc}")
-                    self._stop_event.wait(2.0)
+                    _stderr(f"Reconectando listener de eventos Docker ({self.host_name}): {exc}")
+                    self._mark_host_offline(str(exc))
+                    if self._client is not None and self._external_client is None:
+                        try:
+                            self._client.close()
+                        except Exception:
+                            pass
+                        self._client = None
+                    self._stop_event.wait(backoff)
+                    backoff = min(30.0, backoff * 2.0)
 
     def handle_docker_event(self, event: dict) -> None:
         if not isinstance(event, dict):
@@ -552,6 +692,7 @@ class DockerWatcher:
             self_ids=self.self_ids,
             opt_out_label=self.config.opt_out_label,
             exclude_patterns=self.config.exclude_containers,
+            is_local=self.is_local,
         ):
             return
 
@@ -576,10 +717,11 @@ class DockerWatcher:
             exit_code=exit_code,
             details=reason_txt or action_raw,
             service_name=service_name,
+            host_name=self.host_name,
         )
         if ts >= self.boot_ts:
             self.metrics.record_docker_event(
-                app_name, cname, base_action, service=service_name
+                app_name, cname, base_action, service=service_name, host=self.host_name
             )
 
         if base_action == "start":
@@ -601,6 +743,7 @@ class DockerWatcher:
                 ts=ts,
                 sample=alert_msg,
                 service_name=service_name,
+                host_name=self.host_name,
             )
             self.alert_engine.handle_alert(
                 app_name=app_name,
@@ -609,4 +752,60 @@ class DockerWatcher:
                 level="CRITICAL",
                 raw_message=alert_msg,
                 service_name=service_name,
+                host_name=self.host_name,
             )
+
+
+class MultiHostDockerWatcher:
+    """Coordinates one DockerWatcher per configured local/remote Docker host."""
+
+    def __init__(
+        self,
+        config: MonitorConfig,
+        storage: MonitorStorage,
+        metrics: MonitorMetrics,
+        alert_engine: AlertEngine,
+        docker_client=None,
+        boot_ts: Optional[datetime] = None,
+    ):
+        self.config = config
+        self.boot_ts = boot_ts or datetime.now(timezone.utc)
+        if self.boot_ts.tzinfo is None:
+            self.boot_ts = self.boot_ts.replace(tzinfo=timezone.utc)
+
+        self.watchers: List[DockerWatcher] = []
+        for idx, (h_name, h_url, is_local) in enumerate(config.get_docker_hosts()):
+            injected_client = docker_client if (is_local or idx == 0) and docker_client is not None else None
+            self.watchers.append(
+                DockerWatcher(
+                    config=config,
+                    storage=storage,
+                    metrics=metrics,
+                    alert_engine=alert_engine,
+                    docker_client=injected_client,
+                    boot_ts=self.boot_ts,
+                    host_name=h_name,
+                    docker_url=h_url,
+                    is_local=is_local,
+                )
+            )
+
+    def start(self) -> None:
+        for w in self.watchers:
+            w.start()
+
+    def stop(self) -> None:
+        for w in self.watchers:
+            w.stop()
+
+    def get_monitored_count(self) -> int:
+        return sum(w.get_monitored_count() for w in self.watchers)
+
+    def get_monitored_containers_info(self) -> List[dict]:
+        items: List[dict] = []
+        for w in self.watchers:
+            items.extend(w.get_monitored_containers_info())
+        return items
+
+    def get_hosts_status(self) -> List[dict]:
+        return [w.get_host_status() for w in self.watchers]

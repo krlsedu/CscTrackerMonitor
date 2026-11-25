@@ -15,14 +15,16 @@ _RULE_PROMPT_TEMPLATE = (
     "Analise o alerta original e a resposta do usuário e retorne APENAS um JSON válido com:\n"
     '{{\n'
     '  "action": "ignore | threshold | snooze | remove",\n'
-    '  "scope": "service | global",\n'
+    '  "scope": "host_service | service | global",\n'
     '  "threshold": <int opcional >= 1 para action=threshold>,\n'
     '  "window_minutes": <int opcional >= 1 para action=threshold, padrão 5>,\n'
     '  "cooldown_minutes": <int opcional >= 0 para action=threshold, padrão 30>,\n'
     '  "expires_at": "<ISO-8601 UTC com Z obrigatório para action=snooze>",\n'
     '  "reason": "<motivo curto em português>"\n'
     "}}\n"
-    "Use scope='global' apenas se o usuário pedir explicitamente para todos os serviços."
+    "Use scope='host_service' por padrão para aplicar apenas no host e serviço do alerta; "
+    "use scope='service' se o usuário pedir em todos os hosts para esse serviço; "
+    "use scope='global' apenas se o usuário pedir explicitamente para todos os serviços."
 )
 
 _TRIAGE_PROMPT = (
@@ -91,9 +93,9 @@ def validate_rule_payload(data: Any) -> Optional[dict]:
     if action not in {"ignore", "threshold", "snooze", "remove"}:
         return None
 
-    scope = str(data.get("scope") or "service").strip().lower()
-    if scope not in {"service", "global"}:
-        scope = "service"
+    scope = str(data.get("scope") or "host_service").strip().lower()
+    if scope not in {"host_service", "service", "global"}:
+        scope = "host_service"
 
     threshold = None
     window_minutes = None

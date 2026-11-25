@@ -143,7 +143,7 @@ class TestAnomalyDetector(unittest.TestCase):
 
             # Prometheus counter incremented
             prom_out = self.metrics.render_prometheus().decode("utf-8")
-            self.assertIn('monitor_anomalies_total{app="CscTrackerBff",service="bff",type="log_spike"} 1.0', prom_out)
+            self.assertIn('monitor_anomalies_total{app="CscTrackerBff",host="VPS",service="bff",type="log_spike"} 1.0', prom_out)
 
             # Second run within 30m cooldown emits nothing
             self.assertEqual(detector.evaluate_once(now_utc=now, now_mono=200.0), [])

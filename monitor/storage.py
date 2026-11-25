@@ -53,9 +53,10 @@ def _format_app_service(app_name: str, service_name: Optional[str]) -> str:
 class MonitorStorage:
     """Thread-safe SQLite WAL storage with in-RAM batch accumulator for stats."""
 
-    def __init__(self, db_path: str, retention_days: int = 30):
+    def __init__(self, db_path: str, retention_days: int = 30, default_host: str = "VPS"):
         self.db_path = db_path
         self.retention_days = max(1, retention_days)
+        self.default_host = (default_host or "VPS").strip()
         parent = os.path.dirname(os.path.abspath(db_path))
         if parent:
             os.makedirs(parent, exist_ok=True)
@@ -66,11 +67,14 @@ class MonitorStorage:
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
 
-        self._checkpoints: Dict[str, Tuple[str, str, str, int]] = {}
-        self._log_buckets: Dict[Tuple[str, str, str, str, str], int] = {}
-        self._http_buckets: Dict[Tuple[str, str, str, str, str, str], List[float]] = {}
-        self._error_updates: Dict[Tuple[str, str, str], dict] = {}
-        self._docker_events: List[Tuple[str, str, str, str, str, str, str]] = []
+        self._checkpoints: Dict[Tuple[str, str], Tuple[str, str, str, int]] = {}
+        self._log_buckets: Dict[Tuple[str, str, str, str, str, str], int] = {}
+        self._http_buckets: Dict[Tuple[str, str, str, str, str, str, str, int], List[float]] = {}
+        self._error_updates: Dict[Tuple[str, str, str, str], dict] = {}
+        self._docker_events: List[Tuple[str, str, str, str, str, str, str, str]] = []
+
+    def _resolve_host(self, host_name: str = "") -> str:
+        return (host_name or self.default_host or "VPS").strip()
 
     @staticmethod
     def _table_columns(cur: sqlite3.Cursor, table: str) -> Set[str]:
@@ -189,6 +193,162 @@ class MonitorStorage:
                 """
             )
 
+    def _migrate_add_host_name(self, cur: sqlite3.Cursor) -> None:
+        host = self.default_host
+
+        if "host_name" not in self._table_columns(cur, "rules"):
+            cur.executescript(
+                """
+                CREATE TABLE rules_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    scope TEXT NOT NULL,
+                    host_name TEXT NOT NULL DEFAULT '*',
+                    service_name TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    threshold INTEGER,
+                    window_minutes INTEGER,
+                    cooldown_minutes INTEGER,
+                    expires_at TEXT,
+                    reason TEXT,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(scope, host_name, service_name, fingerprint)
+                );
+                INSERT INTO rules_new
+                    (id, scope, host_name, service_name, fingerprint, action, threshold,
+                     window_minutes, cooldown_minutes, expires_at, reason, updated_at)
+                SELECT id, scope, '*', service_name, fingerprint, action, threshold,
+                       window_minutes, cooldown_minutes, expires_at, reason, updated_at
+                FROM rules;
+                DROP TABLE rules;
+                ALTER TABLE rules_new RENAME TO rules;
+                """
+            )
+
+        if "host_name" not in self._table_columns(cur, "container_checkpoints"):
+            cur.execute(
+                """
+                CREATE TABLE container_checkpoints_new (
+                    host_name TEXT NOT NULL DEFAULT '',
+                    container_id TEXT NOT NULL,
+                    container_name TEXT NOT NULL,
+                    app_name TEXT NOT NULL,
+                    service_name TEXT NOT NULL DEFAULT '',
+                    last_ts_ns INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(host_name, container_id)
+                )
+                """
+            )
+            cur.execute(
+                """
+                INSERT INTO container_checkpoints_new
+                    (host_name, container_id, container_name, app_name, service_name, last_ts_ns, updated_at)
+                SELECT ?, container_id, container_name, app_name, service_name, last_ts_ns, updated_at
+                FROM container_checkpoints
+                """,
+                (host,),
+            )
+            cur.execute("DROP TABLE container_checkpoints")
+            cur.execute("ALTER TABLE container_checkpoints_new RENAME TO container_checkpoints")
+
+        if "host_name" not in self._table_columns(cur, "error_fingerprints"):
+            cur.execute(
+                """
+                CREATE TABLE error_fingerprints_new (
+                    fingerprint TEXT NOT NULL,
+                    host_name TEXT NOT NULL DEFAULT '',
+                    app_name TEXT NOT NULL,
+                    service_name TEXT NOT NULL DEFAULT '',
+                    level TEXT NOT NULL,
+                    first_seen TEXT NOT NULL,
+                    last_seen TEXT NOT NULL,
+                    count INTEGER NOT NULL,
+                    last_sample TEXT NOT NULL,
+                    ai_summary TEXT,
+                    PRIMARY KEY(fingerprint, host_name, app_name, service_name)
+                )
+                """
+            )
+            cur.execute(
+                """
+                INSERT INTO error_fingerprints_new
+                    (fingerprint, host_name, app_name, service_name, level, first_seen, last_seen, count, last_sample, ai_summary)
+                SELECT fingerprint, ?, app_name, service_name, level, first_seen, last_seen, count, last_sample, ai_summary
+                FROM error_fingerprints
+                """,
+                (host,),
+            )
+            cur.execute("DROP TABLE error_fingerprints")
+            cur.execute("ALTER TABLE error_fingerprints_new RENAME TO error_fingerprints")
+
+        if "host_name" not in self._table_columns(cur, "log_stats_buckets"):
+            cur.execute(
+                """
+                CREATE TABLE log_stats_buckets_new (
+                    bucket_ts TEXT NOT NULL,
+                    host_name TEXT NOT NULL DEFAULT '',
+                    app_name TEXT NOT NULL,
+                    service_name TEXT NOT NULL DEFAULT '',
+                    container_name TEXT NOT NULL,
+                    level TEXT NOT NULL,
+                    count INTEGER NOT NULL,
+                    PRIMARY KEY(bucket_ts, host_name, app_name, service_name, container_name, level)
+                )
+                """
+            )
+            cur.execute(
+                """
+                INSERT INTO log_stats_buckets_new
+                    (bucket_ts, host_name, app_name, service_name, container_name, level, count)
+                SELECT bucket_ts, ?, app_name, service_name, container_name, level, count
+                FROM log_stats_buckets
+                """,
+                (host,),
+            )
+            cur.execute("DROP TABLE log_stats_buckets")
+            cur.execute("ALTER TABLE log_stats_buckets_new RENAME TO log_stats_buckets")
+
+        if "host_name" not in self._table_columns(cur, "http_endpoint_stats"):
+            cur.execute(
+                """
+                CREATE TABLE http_endpoint_stats_new (
+                    bucket_ts TEXT NOT NULL,
+                    host_name TEXT NOT NULL DEFAULT '',
+                    app_name TEXT NOT NULL,
+                    service_name TEXT NOT NULL DEFAULT '',
+                    method TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    status_class TEXT NOT NULL,
+                    status_code INTEGER NOT NULL DEFAULT 0,
+                    count INTEGER NOT NULL,
+                    duration_sum REAL NOT NULL,
+                    duration_max REAL NOT NULL,
+                    PRIMARY KEY(bucket_ts, host_name, app_name, service_name, method, path, status_class, status_code)
+                )
+                """
+            )
+            cur.execute(
+                """
+                INSERT INTO http_endpoint_stats_new
+                    (bucket_ts, host_name, app_name, service_name, method, path, status_class, status_code, count, duration_sum, duration_max)
+                SELECT bucket_ts, ?, app_name, service_name, method, path, status_class, status_code, count, duration_sum, duration_max
+                FROM http_endpoint_stats
+                """,
+                (host,),
+            )
+            cur.execute("DROP TABLE http_endpoint_stats")
+            cur.execute("ALTER TABLE http_endpoint_stats_new RENAME TO http_endpoint_stats")
+
+        if "host_name" not in self._table_columns(cur, "docker_events"):
+            cur.execute(
+                "ALTER TABLE docker_events ADD COLUMN host_name TEXT NOT NULL DEFAULT ''"
+            )
+            cur.execute(
+                "UPDATE docker_events SET host_name = ? WHERE host_name = ''",
+                (host,),
+            )
+
     def _init_schema(self) -> None:
         with self._db_lock:
             cur = self._conn.cursor()
@@ -200,6 +360,7 @@ class MonitorStorage:
                 CREATE TABLE IF NOT EXISTS rules (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     scope TEXT NOT NULL,
+                    host_name TEXT NOT NULL DEFAULT '*',
                     service_name TEXT NOT NULL,
                     fingerprint TEXT NOT NULL,
                     action TEXT NOT NULL,
@@ -209,20 +370,23 @@ class MonitorStorage:
                     expires_at TEXT,
                     reason TEXT,
                     updated_at TEXT NOT NULL,
-                    UNIQUE(scope, service_name, fingerprint)
+                    UNIQUE(scope, host_name, service_name, fingerprint)
                 );
 
                 CREATE TABLE IF NOT EXISTS container_checkpoints (
-                    container_id TEXT PRIMARY KEY,
+                    host_name TEXT NOT NULL DEFAULT '',
+                    container_id TEXT NOT NULL,
                     container_name TEXT NOT NULL,
                     app_name TEXT NOT NULL,
                     service_name TEXT NOT NULL DEFAULT '',
                     last_ts_ns INTEGER NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(host_name, container_id)
                 );
 
                 CREATE TABLE IF NOT EXISTS error_fingerprints (
                     fingerprint TEXT NOT NULL,
+                    host_name TEXT NOT NULL DEFAULT '',
                     app_name TEXT NOT NULL,
                     service_name TEXT NOT NULL DEFAULT '',
                     level TEXT NOT NULL,
@@ -231,21 +395,23 @@ class MonitorStorage:
                     count INTEGER NOT NULL,
                     last_sample TEXT NOT NULL,
                     ai_summary TEXT,
-                    PRIMARY KEY(fingerprint, app_name, service_name)
+                    PRIMARY KEY(fingerprint, host_name, app_name, service_name)
                 );
 
                 CREATE TABLE IF NOT EXISTS log_stats_buckets (
                     bucket_ts TEXT NOT NULL,
+                    host_name TEXT NOT NULL DEFAULT '',
                     app_name TEXT NOT NULL,
                     service_name TEXT NOT NULL DEFAULT '',
                     container_name TEXT NOT NULL,
                     level TEXT NOT NULL,
                     count INTEGER NOT NULL,
-                    PRIMARY KEY(bucket_ts, app_name, service_name, container_name, level)
+                    PRIMARY KEY(bucket_ts, host_name, app_name, service_name, container_name, level)
                 );
 
                 CREATE TABLE IF NOT EXISTS http_endpoint_stats (
                     bucket_ts TEXT NOT NULL,
+                    host_name TEXT NOT NULL DEFAULT '',
                     app_name TEXT NOT NULL,
                     service_name TEXT NOT NULL DEFAULT '',
                     method TEXT NOT NULL,
@@ -255,12 +421,13 @@ class MonitorStorage:
                     count INTEGER NOT NULL,
                     duration_sum REAL NOT NULL,
                     duration_max REAL NOT NULL,
-                    PRIMARY KEY(bucket_ts, app_name, service_name, method, path, status_class, status_code)
+                    PRIMARY KEY(bucket_ts, host_name, app_name, service_name, method, path, status_class, status_code)
                 );
 
                 CREATE TABLE IF NOT EXISTS docker_events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     ts TEXT NOT NULL,
+                    host_name TEXT NOT NULL DEFAULT '',
                     app_name TEXT NOT NULL,
                     service_name TEXT NOT NULL DEFAULT '',
                     container_name TEXT NOT NULL,
@@ -272,6 +439,7 @@ class MonitorStorage:
             )
             self._migrate_add_service_name(cur)
             self._migrate_add_status_code(cur)
+            self._migrate_add_host_name(cur)
             cur.executescript(
                 """
                 CREATE INDEX IF NOT EXISTS idx_log_buckets_ts ON log_stats_buckets(bucket_ts);
@@ -297,12 +465,15 @@ class MonitorStorage:
         app_name: str,
         ts_ns: int,
         service_name: str = "",
+        host_name: str = "",
     ) -> None:
+        h = self._resolve_host(host_name)
         svc = _resolve_svc(app_name, service_name)
+        key = (h, container_id)
         with self._buf_lock:
-            existing = self._checkpoints.get(container_id)
+            existing = self._checkpoints.get(key)
             if existing is None or ts_ns > existing[3]:
-                self._checkpoints[container_id] = (container_name, app_name, svc, ts_ns)
+                self._checkpoints[key] = (container_name, app_name, svc, ts_ns)
 
     def record_log(
         self,
@@ -311,9 +482,11 @@ class MonitorStorage:
         container_name: str,
         level: str,
         service_name: str = "",
+        host_name: str = "",
     ) -> None:
+        h = self._resolve_host(host_name)
         svc = _resolve_svc(app_name, service_name)
-        key = (_minute_bucket(ts), app_name, svc, container_name, level)
+        key = (_minute_bucket(ts), h, app_name, svc, container_name, level)
         with self._buf_lock:
             self._log_buckets[key] = self._log_buckets.get(key, 0) + 1
 
@@ -323,11 +496,14 @@ class MonitorStorage:
         app_name: str,
         metric: HttpMetric,
         service_name: str = "",
+        host_name: str = "",
     ) -> None:
+        h = self._resolve_host(host_name)
         svc = _resolve_svc(app_name, service_name)
         status_code = int(metric.status)
         key = (
             _minute_bucket(ts),
+            h,
             app_name,
             svc,
             metric.method,
@@ -355,13 +531,15 @@ class MonitorStorage:
         sample: str,
         ai_summary: Optional[str] = None,
         service_name: str = "",
+        host_name: str = "",
     ) -> None:
+        h = self._resolve_host(host_name)
         fp = _normalize_fp(fingerprint)
         svc = _resolve_svc(app_name, service_name)
         ts_iso = (
             ts.astimezone(timezone.utc) if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
         ).strftime("%Y-%m-%dT%H:%M:%SZ")
-        key = (fp, app_name, svc)
+        key = (fp, h, app_name, svc)
         with self._buf_lock:
             existing = self._error_updates.get(key)
             if existing is None:
@@ -390,13 +568,15 @@ class MonitorStorage:
         app_name: str,
         ai_summary: str,
         service_name: str = "",
+        host_name: str = "",
     ) -> None:
         if not ai_summary:
             return
+        h = self._resolve_host(host_name)
         fp = _normalize_fp(fingerprint)
         svc = _resolve_svc(app_name, service_name)
         with self._buf_lock:
-            existing = self._error_updates.get((fp, app_name, svc))
+            existing = self._error_updates.get((fp, h, app_name, svc))
             if existing is not None:
                 existing["ai_summary"] = ai_summary
                 return
@@ -404,9 +584,9 @@ class MonitorStorage:
             self._conn.execute(
                 """
                 UPDATE error_fingerprints SET ai_summary = ?
-                WHERE fingerprint = ? AND app_name = ? AND service_name = ?
+                WHERE fingerprint = ? AND host_name = ? AND app_name = ? AND service_name = ?
                 """,
-                (ai_summary[:1000], fp, app_name, svc),
+                (ai_summary[:1000], fp, h, app_name, svc),
             )
             self._conn.commit()
 
@@ -415,20 +595,22 @@ class MonitorStorage:
         fingerprint: str,
         app_name: str,
         service_name: str = "",
+        host_name: str = "",
     ) -> Optional[str]:
+        h = self._resolve_host(host_name)
         fp = _normalize_fp(fingerprint)
         svc = _resolve_svc(app_name, service_name)
         with self._buf_lock:
-            existing = self._error_updates.get((fp, app_name, svc))
+            existing = self._error_updates.get((fp, h, app_name, svc))
             if existing is not None and existing.get("ai_summary"):
                 return existing["ai_summary"]
         with self._db_lock:
             row = self._conn.execute(
                 """
                 SELECT ai_summary FROM error_fingerprints
-                WHERE fingerprint = ? AND app_name = ? AND service_name = ?
+                WHERE fingerprint = ? AND host_name = ? AND app_name = ? AND service_name = ?
                 """,
-                (fp, app_name, svc),
+                (fp, h, app_name, svc),
             ).fetchone()
             if row is not None and row["ai_summary"]:
                 return row["ai_summary"]
@@ -443,14 +625,16 @@ class MonitorStorage:
         exit_code: str = "",
         details: str = "",
         service_name: str = "",
+        host_name: str = "",
     ) -> None:
+        h = self._resolve_host(host_name)
         svc = _resolve_svc(app_name, service_name)
         ts_iso = (
             ts.astimezone(timezone.utc) if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
         ).strftime("%Y-%m-%dT%H:%M:%SZ")
         with self._buf_lock:
             self._docker_events.append(
-                (ts_iso, app_name, svc, container_name, event_type, exit_code or "", details[:500])
+                (ts_iso, h, app_name, svc, container_name, event_type, exit_code or "", details[:500])
             )
 
     def flush(self) -> None:
@@ -481,9 +665,9 @@ class MonitorStorage:
                     self._conn.executemany(
                         """
                         INSERT INTO container_checkpoints
-                            (container_id, container_name, app_name, service_name, last_ts_ns, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(container_id) DO UPDATE SET
+                            (host_name, container_id, container_name, app_name, service_name, last_ts_ns, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(host_name, container_id) DO UPDATE SET
                             container_name = excluded.container_name,
                             app_name = excluded.app_name,
                             service_name = excluded.service_name,
@@ -491,8 +675,8 @@ class MonitorStorage:
                             updated_at = excluded.updated_at
                         """,
                         [
-                            (cid, cname, app, svc, ts_ns, now_iso)
-                            for cid, (cname, app, svc, ts_ns) in checkpoints.items()
+                            (h, cid, cname, app, svc, ts_ns, now_iso)
+                            for (h, cid), (cname, app, svc, ts_ns) in checkpoints.items()
                         ],
                     )
 
@@ -500,14 +684,14 @@ class MonitorStorage:
                     self._conn.executemany(
                         """
                         INSERT INTO log_stats_buckets
-                            (bucket_ts, app_name, service_name, container_name, level, count)
-                        VALUES (?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(bucket_ts, app_name, service_name, container_name, level) DO UPDATE SET
+                            (bucket_ts, host_name, app_name, service_name, container_name, level, count)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(bucket_ts, host_name, app_name, service_name, container_name, level) DO UPDATE SET
                             count = log_stats_buckets.count + excluded.count
                         """,
                         [
-                            (b_ts, app, svc, cname, lvl, cnt)
-                            for (b_ts, app, svc, cname, lvl), cnt in log_buckets.items()
+                            (b_ts, h, app, svc, cname, lvl, cnt)
+                            for (b_ts, h, app, svc, cname, lvl), cnt in log_buckets.items()
                         ],
                     )
 
@@ -515,16 +699,16 @@ class MonitorStorage:
                     self._conn.executemany(
                         """
                         INSERT INTO http_endpoint_stats
-                            (bucket_ts, app_name, service_name, method, path, status_class, status_code, count, duration_sum, duration_max)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(bucket_ts, app_name, service_name, method, path, status_class, status_code) DO UPDATE SET
+                            (bucket_ts, host_name, app_name, service_name, method, path, status_class, status_code, count, duration_sum, duration_max)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(bucket_ts, host_name, app_name, service_name, method, path, status_class, status_code) DO UPDATE SET
                             count = http_endpoint_stats.count + excluded.count,
                             duration_sum = http_endpoint_stats.duration_sum + excluded.duration_sum,
                             duration_max = MAX(http_endpoint_stats.duration_max, excluded.duration_max)
                         """,
                         [
-                            (b_ts, app, svc, method, path, sclass, scode, int(vals[0]), vals[1], vals[2])
-                            for (b_ts, app, svc, method, path, sclass, scode), vals in http_buckets.items()
+                            (b_ts, h, app, svc, method, path, sclass, scode, int(vals[0]), vals[1], vals[2])
+                            for (b_ts, h, app, svc, method, path, sclass, scode), vals in http_buckets.items()
                         ],
                     )
 
@@ -532,9 +716,9 @@ class MonitorStorage:
                     self._conn.executemany(
                         """
                         INSERT INTO error_fingerprints
-                            (fingerprint, app_name, service_name, level, first_seen, last_seen, count, last_sample, ai_summary)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(fingerprint, app_name, service_name) DO UPDATE SET
+                            (fingerprint, host_name, app_name, service_name, level, first_seen, last_seen, count, last_sample, ai_summary)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(fingerprint, host_name, app_name, service_name) DO UPDATE SET
                             level = excluded.level,
                             first_seen = MIN(error_fingerprints.first_seen, excluded.first_seen),
                             last_seen = MAX(error_fingerprints.last_seen, excluded.last_seen),
@@ -545,6 +729,7 @@ class MonitorStorage:
                         [
                             (
                                 fp,
+                                h,
                                 app,
                                 svc,
                                 item["level"],
@@ -554,7 +739,7 @@ class MonitorStorage:
                                 item["sample"],
                                 item["ai_summary"],
                             )
-                            for (fp, app, svc), item in error_updates.items()
+                            for (fp, h, app, svc), item in error_updates.items()
                         ],
                     )
 
@@ -562,8 +747,8 @@ class MonitorStorage:
                     self._conn.executemany(
                         """
                         INSERT INTO docker_events
-                            (ts, app_name, service_name, container_name, event_type, exit_code, details)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                            (ts, host_name, app_name, service_name, container_name, event_type, exit_code, details)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         docker_events,
                     )
@@ -571,15 +756,16 @@ class MonitorStorage:
     # ------------------------------------------------------------------
     # Checkpoints & Retention
     # ------------------------------------------------------------------
-    def get_checkpoint(self, container_id: str) -> Optional[int]:
+    def get_checkpoint(self, container_id: str, host_name: str = "") -> Optional[int]:
+        h = self._resolve_host(host_name)
         with self._buf_lock:
-            buffered = self._checkpoints.get(container_id)
+            buffered = self._checkpoints.get((h, container_id))
             if buffered is not None:
                 return buffered[3]
         with self._db_lock:
             row = self._conn.execute(
-                "SELECT last_ts_ns FROM container_checkpoints WHERE container_id = ?",
-                (container_id,),
+                "SELECT last_ts_ns FROM container_checkpoints WHERE host_name = ? AND container_id = ?",
+                (h, container_id),
             ).fetchone()
             return int(row["last_ts_ns"]) if row is not None else None
 
@@ -615,19 +801,28 @@ class MonitorStorage:
         cooldown_minutes: Optional[int] = None,
         expires_at: Optional[str] = None,
         reason: Optional[str] = None,
+        host_name: str = "*",
     ) -> None:
         fp = _normalize_fp(fingerprint)
-        svc = "global" if scope == "global" else service_name.strip()
+        if scope == "global":
+            svc = "global"
+            h = "*"
+        elif scope == "service":
+            svc = service_name.strip()
+            h = "*"
+        else:
+            svc = service_name.strip()
+            h = self._resolve_host(host_name if host_name and host_name != "*" else "")
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         with self._db_lock:
             with self._conn:
                 self._conn.execute(
                     """
                     INSERT INTO rules
-                        (scope, service_name, fingerprint, action, threshold, window_minutes,
+                        (scope, host_name, service_name, fingerprint, action, threshold, window_minutes,
                          cooldown_minutes, expires_at, reason, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(scope, service_name, fingerprint) DO UPDATE SET
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(scope, host_name, service_name, fingerprint) DO UPDATE SET
                         action = excluded.action,
                         threshold = excluded.threshold,
                         window_minutes = excluded.window_minutes,
@@ -638,6 +833,7 @@ class MonitorStorage:
                     """,
                     (
                         scope,
+                        h,
                         svc,
                         fp,
                         action,
@@ -650,14 +846,28 @@ class MonitorStorage:
                     ),
                 )
 
-    def delete_rule(self, scope: str, service_name: str, fingerprint: str) -> int:
+    def delete_rule(
+        self,
+        scope: str,
+        service_name: str,
+        fingerprint: str,
+        host_name: str = "*",
+    ) -> int:
         fp = _normalize_fp(fingerprint)
-        svc = "global" if scope == "global" else service_name.strip()
+        if scope == "global":
+            svc = "global"
+            h = "*"
+        elif scope == "service":
+            svc = service_name.strip()
+            h = "*"
+        else:
+            svc = service_name.strip()
+            h = self._resolve_host(host_name if host_name and host_name != "*" else "")
         with self._db_lock:
             with self._conn:
                 cur = self._conn.execute(
-                    "DELETE FROM rules WHERE scope = ? AND service_name = ? AND fingerprint = ?",
-                    (scope, svc, fp),
+                    "DELETE FROM rules WHERE scope = ? AND host_name = ? AND service_name = ? AND fingerprint = ?",
+                    (scope, h, svc, fp),
                 )
                 return cur.rowcount
 
@@ -667,10 +877,12 @@ class MonitorStorage:
         fingerprint: str,
         now_utc: Optional[datetime] = None,
         service_name: str = "",
+        host_name: str = "",
     ) -> Optional[dict]:
         fp = _normalize_fp(fingerprint)
         if not fp:
             return None
+        h = self._resolve_host(host_name)
         svc = _resolve_svc(app_name, service_name)
         now = now_utc or datetime.now(timezone.utc)
         if now.tzinfo is None:
@@ -681,14 +893,20 @@ class MonitorStorage:
                 """
                 SELECT * FROM rules
                 WHERE fingerprint = ?
-                  AND ((scope = 'service' AND service_name IN (?, ?)) OR scope = 'global')
+                  AND (
+                      (scope = 'host_service' AND LOWER(host_name) = LOWER(?) AND service_name IN (?, ?))
+                      OR (scope = 'service' AND service_name IN (?, ?))
+                      OR scope = 'global'
+                  )
                 ORDER BY CASE
-                    WHEN scope = 'service' AND service_name = ? THEN 0
-                    WHEN scope = 'service' AND service_name = ? THEN 1
-                    ELSE 2
+                    WHEN scope = 'host_service' AND LOWER(host_name) = LOWER(?) AND service_name = ? THEN 0
+                    WHEN scope = 'host_service' AND LOWER(host_name) = LOWER(?) AND service_name = ? THEN 1
+                    WHEN scope = 'service' AND service_name = ? THEN 2
+                    WHEN scope = 'service' AND service_name = ? THEN 3
+                    ELSE 4
                 END
                 """,
-                (fp, svc, app_name, svc, app_name),
+                (fp, h, svc, app_name, svc, app_name, h, svc, h, app_name, svc, app_name),
             ).fetchall()
 
             expired_ids = []
@@ -736,9 +954,13 @@ class MonitorStorage:
         app_name: Optional[str],
         service_name: Optional[str],
         match_any: Optional[str],
+        host_name: Optional[str] = None,
     ) -> Tuple[str, list]:
         clauses = []
         params: list = []
+        if host_name:
+            clauses.append("LOWER(host_name) = LOWER(?)")
+            params.append(host_name.strip())
         if app_name:
             clauses.append("LOWER(app_name) = LOWER(?)")
             params.append(app_name.strip())
@@ -746,55 +968,66 @@ class MonitorStorage:
             clauses.append("LOWER(service_name) = LOWER(?)")
             params.append(service_name.strip())
         if match_any:
-            clauses.append("(LOWER(app_name) = LOWER(?) OR LOWER(service_name) = LOWER(?))")
+            clauses.append(
+                "(LOWER(app_name) = LOWER(?) OR LOWER(service_name) = LOWER(?) OR LOWER(host_name) = LOWER(?))"
+            )
             cleaned = match_any.strip()
-            params.extend([cleaned, cleaned])
+            params.extend([cleaned, cleaned, cleaned])
         where_sql = (" AND " + " AND ".join(clauses)) if clauses else ""
         return where_sql, params
 
-    def get_status_summary(self, hours: int = 24) -> dict:
+    def get_status_summary(
+        self,
+        hours: int = 24,
+        host_name: Optional[str] = None,
+    ) -> dict:
         self.flush()
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime(
             "%Y-%m-%dT%H:%M:%SZ"
         )
+        where_sql, filter_params = self._build_filter_clauses(
+            None, None, None, host_name=host_name
+        )
         with self._db_lock:
             log_rows = self._conn.execute(
-                """
+                f"""
                 SELECT level, SUM(count) AS total
                 FROM log_stats_buckets
-                WHERE bucket_ts >= ?
+                WHERE bucket_ts >= ? {where_sql}
                 GROUP BY level
                 """,
-                (cutoff,),
+                [cutoff, *filter_params],
             ).fetchall()
             levels = {r["level"]: int(r["total"]) for r in log_rows}
 
             app_rows = self._conn.execute(
-                """
-                SELECT app_name, service_name,
+                f"""
+                SELECT host_name, app_name, service_name,
                        SUM(CASE WHEN level IN ('ERROR', 'CRITICAL') THEN count ELSE 0 END) AS errors,
                        SUM(count) AS total
                 FROM log_stats_buckets
-                WHERE bucket_ts >= ?
-                GROUP BY app_name, service_name
+                WHERE bucket_ts >= ? {where_sql}
+                GROUP BY host_name, app_name, service_name
                 ORDER BY errors DESC, total DESC
                 LIMIT 15
                 """,
-                (cutoff,),
+                [cutoff, *filter_params],
             ).fetchall()
 
             ev_rows = self._conn.execute(
-                """
+                f"""
                 SELECT event_type, COUNT(*) AS total
                 FROM docker_events
-                WHERE ts >= ?
+                WHERE ts >= ? {where_sql}
                 GROUP BY event_type
                 ORDER BY total DESC
                 """,
-                (cutoff,),
+                [cutoff, *filter_params],
             ).fetchall()
 
-            http_summary = self._query_http_status_summary_locked(cutoff, "", [])
+            http_summary = self._query_http_status_summary_locked(
+                cutoff, where_sql, filter_params
+            )
 
             return {
                 "hours": hours,
@@ -845,13 +1078,14 @@ class MonitorStorage:
         app_name: Optional[str] = None,
         service_name: Optional[str] = None,
         match_any: Optional[str] = None,
+        host_name: Optional[str] = None,
     ) -> dict:
         self.flush()
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime(
             "%Y-%m-%dT%H:%M:%SZ"
         )
         where_sql, filter_params = self._build_filter_clauses(
-            app_name, service_name, match_any
+            app_name, service_name, match_any, host_name=host_name
         )
         with self._db_lock:
             return self._query_http_status_summary_locked(
@@ -864,6 +1098,7 @@ class MonitorStorage:
         app_name: Optional[str] = None,
         service_name: Optional[str] = None,
         match_any: Optional[str] = None,
+        host_name: Optional[str] = None,
         limit: int = 10,
     ) -> List[dict]:
         self.flush()
@@ -871,12 +1106,12 @@ class MonitorStorage:
             "%Y-%m-%dT%H:%M:%SZ"
         )
         where_sql, filter_params = self._build_filter_clauses(
-            app_name, service_name, match_any
+            app_name, service_name, match_any, host_name=host_name
         )
         with self._db_lock:
             rows = self._conn.execute(
                 f"""
-                SELECT app_name, service_name, method, path,
+                SELECT host_name, app_name, service_name, method, path,
                        SUM(count) AS total_requests,
                        SUM(duration_sum) / MAX(SUM(count), 1) AS avg_seconds,
                        MAX(duration_max) AS max_seconds,
@@ -884,7 +1119,7 @@ class MonitorStorage:
                        SUM(CASE WHEN status_class = '4xx' THEN count ELSE 0 END) AS err_4xx
                 FROM http_endpoint_stats
                 WHERE bucket_ts >= ? {where_sql}
-                GROUP BY app_name, service_name, method, path
+                GROUP BY host_name, app_name, service_name, method, path
                 HAVING err_5xx > 0 OR err_4xx > 0
                 ORDER BY err_5xx DESC, err_4xx DESC, total_requests DESC
                 LIMIT ?
@@ -900,13 +1135,14 @@ class MonitorStorage:
                     SELECT status_code, SUM(count) AS total
                     FROM http_endpoint_stats
                     WHERE bucket_ts >= ?
-                      AND app_name = ? AND service_name = ? AND method = ? AND path = ?
+                      AND host_name = ? AND app_name = ? AND service_name = ? AND method = ? AND path = ?
                       AND status_class IN ('4xx', '5xx') AND status_code > 0
                     GROUP BY status_code
                     ORDER BY total DESC, status_code ASC
                     """,
                     (
                         cutoff,
+                        item["host_name"],
                         item["app_name"],
                         item["service_name"],
                         item["method"],
@@ -924,26 +1160,31 @@ class MonitorStorage:
         self,
         hours: int = 24,
         limit: int = 12,
+        host_name: Optional[str] = None,
     ) -> List[dict]:
         self.flush()
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime(
             "%Y-%m-%dT%H:%M:%SZ"
         )
+        where_sql, filter_params = self._build_filter_clauses(
+            None, None, None, host_name=host_name
+        )
         with self._db_lock:
             rows = self._conn.execute(
-                """
-                SELECT app_name, service_name, status_class, status_code,
+                f"""
+                SELECT host_name, app_name, service_name, status_class, status_code,
                        SUM(count) AS total
                 FROM http_endpoint_stats
-                WHERE bucket_ts >= ? AND status_class IN ('4xx', '5xx')
-                GROUP BY app_name, service_name, status_class, status_code
+                WHERE bucket_ts >= ? AND status_class IN ('4xx', '5xx') {where_sql}
+                GROUP BY host_name, app_name, service_name, status_class, status_code
                 ORDER BY total DESC
                 """,
-                (cutoff,),
+                [cutoff, *filter_params],
             ).fetchall()
 
-        grouped: Dict[Tuple[str, str], dict] = {}
+        grouped: Dict[Tuple[str, str, str], dict] = {}
         for r in rows:
+            h = r["host_name"]
             app = r["app_name"]
             svc = r["service_name"]
             cnt = int(r["total"] or 0)
@@ -952,8 +1193,9 @@ class MonitorStorage:
             code_val = int(r["status_code"] or 0)
             code_key = str(code_val) if code_val > 0 else r["status_class"]
             entry = grouped.setdefault(
-                (app, svc),
+                (h, app, svc),
                 {
+                    "host_name": h,
                     "app_name": app,
                     "service_name": svc,
                     "total_errors": 0,
@@ -974,6 +1216,7 @@ class MonitorStorage:
         app_name: Optional[str] = None,
         service_name: Optional[str] = None,
         match_any: Optional[str] = None,
+        host_name: Optional[str] = None,
         limit: int = 10,
     ) -> List[dict]:
         self.flush()
@@ -981,7 +1224,7 @@ class MonitorStorage:
             "%Y-%m-%dT%H:%M:%SZ"
         )
         where_sql, filter_params = self._build_filter_clauses(
-            app_name, service_name, match_any
+            app_name, service_name, match_any, host_name=host_name
         )
         with self._db_lock:
             rows = self._conn.execute(
@@ -1001,6 +1244,7 @@ class MonitorStorage:
         app_name: Optional[str] = None,
         service_name: Optional[str] = None,
         match_any: Optional[str] = None,
+        host_name: Optional[str] = None,
         limit: int = 10,
     ) -> List[dict]:
         self.flush()
@@ -1008,12 +1252,12 @@ class MonitorStorage:
             "%Y-%m-%dT%H:%M:%SZ"
         )
         where_sql, filter_params = self._build_filter_clauses(
-            app_name, service_name, match_any
+            app_name, service_name, match_any, host_name=host_name
         )
         with self._db_lock:
             rows = self._conn.execute(
                 f"""
-                SELECT app_name, service_name, method, path,
+                SELECT host_name, app_name, service_name, method, path,
                        SUM(count) AS total_requests,
                        SUM(duration_sum) / MAX(SUM(count), 1) AS avg_seconds,
                        MAX(duration_max) AS max_seconds,
@@ -1021,7 +1265,7 @@ class MonitorStorage:
                        SUM(CASE WHEN status_class = '4xx' THEN count ELSE 0 END) AS err_4xx
                 FROM http_endpoint_stats
                 WHERE bucket_ts >= ? {where_sql}
-                GROUP BY app_name, service_name, method, path
+                GROUP BY host_name, app_name, service_name, method, path
                 ORDER BY avg_seconds DESC, max_seconds DESC
                 LIMIT ?
                 """,
@@ -1055,6 +1299,9 @@ class MonitorStorage:
             svc_parts = []
             for item in http_by_svc:
                 label = _format_app_service(item["app_name"], item.get("service_name"))
+                h_it = item.get("host_name") or ""
+                if h_it and h_it != self.default_host:
+                    label = f"[{h_it}] {label}"
                 c_txt = ", ".join(
                     f"{k}:{v}"
                     for k, v in sorted(
@@ -1067,6 +1314,7 @@ class MonitorStorage:
             lines.append(f"Erros HTTP por serviço/código: {', '.join(svc_parts)}")
         if summary["top_apps"]:
             apps_txt = ", ".join(
+                f"{'[' + a['host_name'] + '] ' if a.get('host_name') and a['host_name'] != self.default_host else ''}"
                 f"{_format_app_service(a['app_name'], a.get('service_name'))}"
                 f"(total={a['total']}, erros={a['errors']})"
                 for a in summary["top_apps"]
@@ -1082,6 +1330,8 @@ class MonitorStorage:
             for err in top_errors:
                 sample_line = (err["last_sample"] or "").splitlines()[0][:90]
                 label = _format_app_service(err["app_name"], err.get("service_name"))
+                if err.get("host_name") and err["host_name"] != self.default_host:
+                    label = f"[{err['host_name']}] {label}"
                 lines.append(
                     f"- [{err['level']}] {label} {err['fingerprint']} "
                     f"x{err['count']} (ultimo={err['last_seen']}): {sample_line}"
@@ -1090,6 +1340,8 @@ class MonitorStorage:
             lines.append("Top endpoints com erros HTTP (4xx/5xx):")
             for ep in http_err_eps:
                 label = _format_app_service(ep["app_name"], ep.get("service_name"))
+                if ep.get("host_name") and ep["host_name"] != self.default_host:
+                    label = f"[{ep['host_name']}] {label}"
                 codes_str = ", ".join(
                     f"{k}:{v}" for k, v in (ep.get("codes") or {}).items()
                 )
@@ -1102,6 +1354,8 @@ class MonitorStorage:
             lines.append("Endpoints mais lentos:")
             for ep in slowest:
                 label = _format_app_service(ep["app_name"], ep.get("service_name"))
+                if ep.get("host_name") and ep["host_name"] != self.default_host:
+                    label = f"[{ep['host_name']}] {label}"
                 lines.append(
                     f"- {label} {ep['method']} {ep['path']}: "
                     f"avg={ep['avg_seconds']:.3f}s max={ep['max_seconds']:.3f}s "
@@ -1166,31 +1420,31 @@ class MonitorStorage:
 
             recent_rows = self._conn.execute(
                 """
-                SELECT app_name, service_name,
+                SELECT host_name, app_name, service_name,
                        SUM(count) AS recent_total,
                        SUM(CASE WHEN level IN ('ERROR', 'CRITICAL') THEN count ELSE 0 END) AS recent_errors
                 FROM log_stats_buckets
                 WHERE bucket_ts > ? AND bucket_ts <= ?
-                GROUP BY app_name, service_name
+                GROUP BY host_name, app_name, service_name
                 """,
                 (recent_cutoff, now_iso),
             ).fetchall()
 
             hist_rows = self._conn.execute(
                 """
-                SELECT app_name, service_name,
+                SELECT host_name, app_name, service_name,
                        SUM(count) AS hist_total,
                        SUM(CASE WHEN level IN ('ERROR', 'CRITICAL') THEN count ELSE 0 END) AS hist_errors
                 FROM log_stats_buckets
                 WHERE bucket_ts >= ? AND bucket_ts <= ?
                   AND substr(bucket_ts, 12, 2) IN (?, ?, ?)
-                GROUP BY app_name, service_name
+                GROUP BY host_name, app_name, service_name
                 """,
                 (hist_start, recent_cutoff, h1, h2, h3),
             ).fetchall()
 
         hist_map = {
-            (r["app_name"], r["service_name"]): (
+            (r["host_name"], r["app_name"], r["service_name"]): (
                 int(r["hist_total"] or 0),
                 int(r["hist_errors"] or 0),
             )
@@ -1199,9 +1453,10 @@ class MonitorStorage:
 
         results = []
         for r in recent_rows:
+            h_name = r["host_name"]
             app_name = r["app_name"]
             svc = r["service_name"]
-            hist_total, hist_errors = hist_map.get((app_name, svc), (0, 0))
+            hist_total, hist_errors = hist_map.get((h_name, app_name, svc), (0, 0))
             if baseline_minutes > 0:
                 baseline_total = (hist_total / baseline_minutes) * window_minutes
                 baseline_errors = (hist_errors / baseline_minutes) * window_minutes
@@ -1210,6 +1465,7 @@ class MonitorStorage:
                 baseline_errors = 0.0
             results.append(
                 {
+                    "host_name": h_name,
                     "app_name": app_name,
                     "service_name": svc,
                     "recent_total": int(r["recent_total"] or 0),
@@ -1243,25 +1499,25 @@ class MonitorStorage:
         with self._db_lock:
             recent_rows = self._conn.execute(
                 """
-                SELECT app_name, service_name,
+                SELECT host_name, app_name, service_name,
                        SUM(count) AS recent_reqs,
                        SUM(duration_sum) / MAX(SUM(count), 1) AS recent_avg_sec,
                        SUM(CASE WHEN status_class = '5xx' THEN count ELSE 0 END) AS recent_5xx,
                        SUM(CASE WHEN status_class = '4xx' THEN count ELSE 0 END) AS recent_4xx
                 FROM http_endpoint_stats
                 WHERE bucket_ts > ? AND bucket_ts <= ?
-                GROUP BY app_name, service_name
+                GROUP BY host_name, app_name, service_name
                 """,
                 (recent_cutoff, now_iso),
             ).fetchall()
 
             worst_rows = self._conn.execute(
                 """
-                SELECT app_name, service_name, method, path,
+                SELECT host_name, app_name, service_name, method, path,
                        SUM(duration_sum) / MAX(SUM(count), 1) AS ep_avg_sec
                 FROM http_endpoint_stats
                 WHERE bucket_ts > ? AND bucket_ts <= ?
-                GROUP BY app_name, service_name, method, path
+                GROUP BY host_name, app_name, service_name, method, path
                 ORDER BY ep_avg_sec DESC
                 """,
                 (recent_cutoff, now_iso),
@@ -1269,7 +1525,7 @@ class MonitorStorage:
 
             hist_rows = self._conn.execute(
                 """
-                SELECT app_name, service_name,
+                SELECT host_name, app_name, service_name,
                        SUM(count) AS hist_reqs,
                        SUM(duration_sum) / MAX(SUM(count), 1) AS hist_avg_sec,
                        SUM(CASE WHEN status_class = '5xx' THEN count ELSE 0 END) AS hist_5xx,
@@ -1277,14 +1533,14 @@ class MonitorStorage:
                 FROM http_endpoint_stats
                 WHERE bucket_ts >= ? AND bucket_ts <= ?
                   AND substr(bucket_ts, 12, 2) IN (?, ?, ?)
-                GROUP BY app_name, service_name
+                GROUP BY host_name, app_name, service_name
                 """,
                 (hist_start, recent_cutoff, h1, h2, h3),
             ).fetchall()
 
         worst_map = {}
         for w in worst_rows:
-            k = (w["app_name"], w["service_name"])
+            k = (w["host_name"], w["app_name"], w["service_name"])
             if k not in worst_map:
                 worst_map[k] = (
                     w["method"],
@@ -1293,16 +1549,17 @@ class MonitorStorage:
                 )
 
         hist_map = {
-            (r["app_name"], r["service_name"]): r for r in hist_rows
+            (r["host_name"], r["app_name"], r["service_name"]): r for r in hist_rows
         }
 
         results = []
         for r in recent_rows:
-            k = (r["app_name"], r["service_name"])
+            k = (r["host_name"], r["app_name"], r["service_name"])
             hr = hist_map.get(k)
             w_method, w_path, w_avg = worst_map.get(k, ("", "", 0.0))
             results.append(
                 {
+                    "host_name": r["host_name"],
                     "app_name": r["app_name"],
                     "service_name": r["service_name"],
                     "recent_reqs": int(r["recent_reqs"] or 0),
@@ -1335,13 +1592,13 @@ class MonitorStorage:
         with self._db_lock:
             rows = self._conn.execute(
                 """
-                SELECT app_name, service_name, container_name,
+                SELECT host_name, app_name, service_name, container_name,
                        SUM(CASE WHEN event_type = 'die' THEN 1 ELSE 0 END) AS die_count,
                        SUM(CASE WHEN event_type = 'restart' THEN 1 ELSE 0 END) AS restart_count
                 FROM docker_events
                 WHERE ts >= ? AND ts <= ?
                   AND event_type IN ('die', 'restart')
-                GROUP BY app_name, service_name, container_name
+                GROUP BY host_name, app_name, service_name, container_name
                 """,
                 (cutoff, now_iso),
             ).fetchall()
@@ -1352,6 +1609,7 @@ class MonitorStorage:
             res_cnt = int(r["restart_count"] or 0)
             results.append(
                 {
+                    "host_name": r["host_name"],
                     "app_name": r["app_name"],
                     "service_name": r["service_name"],
                     "container_name": r["container_name"],
@@ -1364,7 +1622,7 @@ class MonitorStorage:
 
     def get_active_services_in_window(
         self, now_utc: datetime, window_minutes: int
-    ) -> Set[str]:
+    ) -> Set[Tuple[str, str]]:
         now_min = (
             now_utc.astimezone(timezone.utc)
             if now_utc.tzinfo
@@ -1373,16 +1631,17 @@ class MonitorStorage:
         cutoff = (now_min - timedelta(minutes=window_minutes)).strftime(
             "%Y-%m-%dT%H:%M:00Z"
         )
-        active: Set[str] = set()
+        active: Set[Tuple[str, str]] = set()
         with self._db_lock:
             for table in ("log_stats_buckets", "http_endpoint_stats"):
                 rows = self._conn.execute(
-                    f"SELECT DISTINCT app_name, service_name FROM {table} WHERE bucket_ts >= ?",
+                    f"SELECT DISTINCT host_name, app_name, service_name FROM {table} WHERE bucket_ts >= ?",
                     (cutoff,),
                 ).fetchall()
                 for r in rows:
+                    h_low = str(r["host_name"] or "").strip().lower()
                     if r["app_name"]:
-                        active.add(str(r["app_name"]).strip().lower())
+                        active.add((h_low, str(r["app_name"]).strip().lower()))
                     if r["service_name"]:
-                        active.add(str(r["service_name"]).strip().lower())
+                        active.add((h_low, str(r["service_name"]).strip().lower()))
         return active

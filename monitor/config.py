@@ -1,6 +1,6 @@
 from dataclasses import dataclass, field
 import os
-from typing import FrozenSet, Optional, Tuple
+from typing import FrozenSet, List, Optional, Tuple
 
 from dotenv import load_dotenv
 
@@ -63,10 +63,40 @@ def _get_csv_tuple(name: str) -> Tuple[str, ...]:
     return tuple(item.strip().lower() for item in raw.split(",") if item.strip())
 
 
+def _parse_remote_hosts(raw: str) -> Tuple[Tuple[str, str], ...]:
+    if not raw or not raw.strip():
+        return ()
+    hosts: List[Tuple[str, str]] = []
+    seen_names = set()
+    for entry in raw.split(","):
+        item = entry.strip()
+        if not item:
+            continue
+        if "|" in item:
+            url_part, name_part = item.split("|", 1)
+            name = name_part.strip()
+            url = url_part.strip()
+        elif "=" in item:
+            name_part, url_part = item.split("=", 1)
+            name = name_part.strip()
+            url = url_part.strip()
+        else:
+            url = item
+            name = item.replace("tcp://", "").replace("unix://", "").split(":", 1)[0].strip() or item
+        if url and name and name not in seen_names:
+            seen_names.add(name)
+            hosts.append((name, url))
+    return tuple(hosts)
+
+
 @dataclass
 class MonitorConfig:
     port: int = 5000
+    host_name: str = "VPS"
     docker_socket_url: str = "unix:///var/run/docker.sock"
+    remote_hosts: Tuple[Tuple[str, str], ...] = ()
+    remote_docker_timeout: int = 15
+    host_offline_minutes: int = 3
     opt_out_label: str = "logmonitor.enabled"
     exclude_containers: Tuple[str, ...] = ()
     db_path: str = "/app/data/monitor.db"
@@ -129,10 +159,21 @@ class MonitorConfig:
             )
         ai_auth_token = _get_str_env("TOKEN_CSCTRACKER") or _get_str_env("API_TOKEN")
 
+        remote_raw = _get_str_env("MONITOR_REMOTE_HOSTS") or _get_str_env(
+            "MONITOR_DOCKER_HOSTS"
+        )
         return cls(
             port=_get_int_env("PORT", 5000, minimum=1),
+            host_name=_get_str_env("MONITOR_HOST_NAME", "VPS"),
             docker_socket_url=_get_str_env(
                 "DOCKER_SOCKET_URL", "unix:///var/run/docker.sock"
+            ),
+            remote_hosts=_parse_remote_hosts(remote_raw),
+            remote_docker_timeout=_get_int_env(
+                "MONITOR_REMOTE_DOCKER_TIMEOUT", 15, minimum=3
+            ),
+            host_offline_minutes=_get_int_env(
+                "MONITOR_HOST_OFFLINE_MINUTES", 3, minimum=1
             ),
             opt_out_label=_get_str_env("MONITOR_OPT_OUT_LABEL", "logmonitor.enabled"),
             exclude_containers=_get_csv_tuple("MONITOR_EXCLUDE_CONTAINERS"),
@@ -208,3 +249,17 @@ class MonitorConfig:
             ),
             anomaly_silence_services=_get_csv_tuple("ANOMALY_SILENCE_SERVICES"),
         )
+
+    def get_docker_hosts(self) -> List[Tuple[str, str, bool]]:
+        local_name = self.host_name or "VPS"
+        hosts: List[Tuple[str, str, bool]] = []
+        has_local_in_remote = any(
+            name == local_name and url.startswith("unix://")
+            for name, url in self.remote_hosts
+        )
+        if not has_local_in_remote:
+            hosts.append((local_name, self.docker_socket_url, True))
+        for name, url in self.remote_hosts:
+            is_local = url.startswith("unix://") and name == local_name
+            hosts.append((name, url, is_local))
+        return hosts

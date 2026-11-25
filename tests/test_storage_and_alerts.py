@@ -133,7 +133,7 @@ class TestStorageMetricsAndAlerts(unittest.TestCase):
             self.assertLessEqual(len(sent_text), TELEGRAM_MAX_LEN)
             self.assertNotIn("sk-proj-secret", sent_text)
             self.assertIn("&lt;boom&gt;", sent_text)
-            self.assertTrue(sent_text.endswith("🔖 fp:aifp1234 | svc:CscTrackerAI"))
+            self.assertTrue(sent_text.endswith("🔖 fp:aifp1234 | svc:CscTrackerAI | host:VPS"))
 
     def test_prometheus_cardinality_guard_and_render(self):
         metrics = MonitorMetrics(max_path_cardinality=2)
@@ -148,7 +148,7 @@ class TestStorageMetricsAndAlerts(unittest.TestCase):
         self.assertIn('path="/p2"', output)
         self.assertIn('path="/:other"', output)
         self.assertNotIn('path="/p3"', output)
-        self.assertIn("monitor_monitored_containers 3.0", output)
+        self.assertIn('monitor_monitored_containers{host="VPS"} 3.0', output)
 
     def test_same_app_name_separated_by_service_name(self):
         now = datetime.now(timezone.utc)

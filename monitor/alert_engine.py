@@ -86,10 +86,10 @@ class AlertEngine:
         self.seen_max_size = max(1, seen_max_size)
 
         self._lock = threading.Lock()
-        self._seen_fingerprints: OrderedDict[Tuple[str, str, str], float] = OrderedDict()
-        self._occurrences: Dict[Tuple[str, str, str], deque] = {}
-        self._cooldown_until: Dict[Tuple[str, str, str], float] = {}
-        self._ai_summaries: Dict[Tuple[str, str, str], str] = {}
+        self._seen_fingerprints: OrderedDict[Tuple[str, str, str, str], float] = OrderedDict()
+        self._occurrences: Dict[Tuple[str, str, str, str], deque] = {}
+        self._cooldown_until: Dict[Tuple[str, str, str, str], float] = {}
+        self._ai_summaries: Dict[Tuple[str, str, str, str], str] = {}
         self._dispatch_semaphore = threading.Semaphore(4)
 
     @property
@@ -103,7 +103,7 @@ class AlertEngine:
             and _normalize_service_id(service_name) not in ANTI_LOOP_SERVICES
         )
 
-    def _touch_seen(self, key: Tuple[str, str, str], now_mono: float) -> None:
+    def _touch_seen(self, key: Tuple[str, str, str, str], now_mono: float) -> None:
         self._seen_fingerprints[key] = now_mono
         self._seen_fingerprints.move_to_end(key)
         while len(self._seen_fingerprints) > self.seen_max_size:
@@ -120,16 +120,18 @@ class AlertEngine:
         now_mono: Optional[float] = None,
         now_utc: Optional[datetime] = None,
         service_name: str = "",
+        host_name: str = "",
     ) -> Tuple[bool, str, int]:
         if not fingerprint:
             return False, "empty_fingerprint", 0
 
+        host = (host_name or self.config.host_name or "VPS").strip()
         svc = (service_name or app_name).strip()
         mono = time.monotonic() if now_mono is None else now_mono
         rule = self.storage.get_effective_rule(
-            app_name, fingerprint, now_utc=now_utc, service_name=svc
+            app_name, fingerprint, now_utc=now_utc, service_name=svc, host_name=host
         )
-        key = (app_name, svc, fingerprint)
+        key = (host, app_name, svc, fingerprint)
         norm_level = (level or "ERROR").upper()
 
         with self._lock:
@@ -210,16 +212,20 @@ class AlertEngine:
         reason: str = "",
         count: int = 1,
         service_name: str = "",
+        host_name: str = "",
     ) -> str:
+        host = (host_name or self.config.host_name or "VPS").strip()
         svc = (service_name or app_name).strip()
         safe_app = html.escape(app_name, quote=False)
         safe_svc = html.escape(svc, quote=False)
+        safe_host = html.escape(host, quote=False)
         safe_container = html.escape(container_name, quote=False)
         safe_level = html.escape((level or "ERROR").upper(), quote=False)
         safe_fp = html.escape(fingerprint, quote=False)
 
         emoji = "🚨" if safe_level == "CRITICAL" else "⚠️"
         header_lines = [f"{emoji} <b>{safe_level}</b> em <code>{safe_app}</code>"]
+        header_lines.append(f"🖥️ Host: <code>{safe_host}</code>")
         if svc and svc != app_name:
             header_lines.append(f"🧩 Serviço: <code>{safe_svc}</code>")
         if container_name and container_name not in {app_name, svc}:
@@ -228,7 +234,7 @@ class AlertEngine:
             header_lines.append(f"🔁 Recorrência: {count}x na janela")
 
         header = "\n".join(header_lines)
-        footer = f"🔖 {safe_fp} | svc:{safe_svc}"
+        footer = f"🔖 {safe_fp} | svc:{safe_svc} | host:{safe_host}"
 
         ai_section = ""
         if ai_summary:
@@ -284,13 +290,15 @@ class AlertEngine:
         sanitized_body: str,
         reason: str,
         count: int,
+        host_name: str = "",
     ) -> None:
-        key = (app_name, service_name, fingerprint)
+        host = (host_name or self.config.host_name or "VPS").strip()
+        key = (host, app_name, service_name, fingerprint)
         with self._lock:
             ai_summary = self._ai_summaries.get(key)
         if ai_summary is None:
             ai_summary = self.storage.get_error_ai_summary(
-                fingerprint, app_name, service_name=service_name
+                fingerprint, app_name, service_name=service_name, host_name=host
             )
             if ai_summary:
                 with self._lock:
@@ -302,7 +310,7 @@ class AlertEngine:
                 with self._lock:
                     self._ai_summaries[key] = ai_summary
                 self.storage.update_error_ai_summary(
-                    fingerprint, app_name, ai_summary, service_name=service_name
+                    fingerprint, app_name, ai_summary, service_name=service_name, host_name=host
                 )
 
         msg = self.format_telegram_message(
@@ -315,9 +323,10 @@ class AlertEngine:
             reason=reason,
             count=count,
             service_name=service_name,
+            host_name=host,
         )
         if self._send_telegram(msg) and self.metrics is not None:
-            self.metrics.record_alert(app_name, level, reason, service=service_name)
+            self.metrics.record_alert(app_name, level, reason, service=service_name, host=host)
 
     def handle_alert(
         self,
@@ -329,10 +338,12 @@ class AlertEngine:
         now_mono: Optional[float] = None,
         now_utc: Optional[datetime] = None,
         service_name: str = "",
+        host_name: str = "",
     ) -> bool:
         if not self.telegram_enabled:
             return False
 
+        host = (host_name or self.config.host_name or "VPS").strip()
         svc = (service_name or app_name).strip()
         should_send, reason, count = self.should_alert(
             app_name=app_name,
@@ -341,6 +352,7 @@ class AlertEngine:
             now_mono=now_mono,
             now_utc=now_utc,
             service_name=svc,
+            host_name=host,
         )
         if not should_send:
             return False
@@ -356,6 +368,7 @@ class AlertEngine:
                 sanitized_body=sanitized_body,
                 reason=reason,
                 count=count,
+                host_name=host,
             )
             return True
 
@@ -374,6 +387,7 @@ class AlertEngine:
                     sanitized_body=sanitized_body,
                     reason=reason,
                     count=count,
+                    host_name=host,
                 )
             except Exception as exc:
                 _stderr(f"Erro no worker de alerta ({fingerprint}): {exc}")
@@ -402,21 +416,25 @@ class AlertEngine:
         fingerprint: str,
         ai_summary: Optional[str] = None,
         container_name: str = "",
+        host_name: str = "",
     ) -> str:
+        host = (host_name or self.config.host_name or "VPS").strip()
         svc = (service_name or app_name).strip()
         safe_app = html.escape(app_name, quote=False)
         safe_svc = html.escape(svc, quote=False)
+        safe_host = html.escape(host, quote=False)
         safe_title = html.escape(title, quote=False)
         safe_fp = html.escape(fingerprint, quote=False)
 
         header_lines = [f"<b>{safe_title}</b> em <code>{safe_app}</code>"]
+        header_lines.append(f"🖥️ Host: <code>{safe_host}</code>")
         if svc and svc != app_name:
             header_lines.append(f"🧩 Serviço: <code>{safe_svc}</code>")
         if container_name and container_name not in {app_name, svc}:
             header_lines.append(f"🐳 Container: <code>{html.escape(container_name, quote=False)}</code>")
 
         header = "\n".join(header_lines)
-        footer = f"🔖 {safe_fp} | svc:{safe_svc}"
+        footer = f"🔖 {safe_fp} | svc:{safe_svc} | host:{safe_host}"
 
         ai_section = ""
         if ai_summary:
@@ -450,13 +468,15 @@ class AlertEngine:
         fingerprint: str,
         level: str,
         sanitized_body: str,
+        host_name: str = "",
     ) -> None:
-        key = (app_name, service_name, fingerprint)
+        host = (host_name or self.config.host_name or "VPS").strip()
+        key = (host, app_name, service_name, fingerprint)
         with self._lock:
             ai_summary = self._ai_summaries.get(key)
         if ai_summary is None:
             ai_summary = self.storage.get_error_ai_summary(
-                fingerprint, app_name, service_name=service_name
+                fingerprint, app_name, service_name=service_name, host_name=host
             )
             if ai_summary:
                 with self._lock:
@@ -470,7 +490,7 @@ class AlertEngine:
                 with self._lock:
                     self._ai_summaries[key] = ai_summary
                 self.storage.update_error_ai_summary(
-                    fingerprint, app_name, ai_summary, service_name=service_name
+                    fingerprint, app_name, ai_summary, service_name=service_name, host_name=host
                 )
 
         msg = self.format_anomaly_telegram_message(
@@ -482,10 +502,11 @@ class AlertEngine:
             fingerprint=fingerprint,
             ai_summary=ai_summary,
             container_name=container_name,
+            host_name=host,
         )
         if self._send_telegram(msg) and self.metrics is not None:
             self.metrics.record_alert(
-                app_name, level, f"anomaly_{anomaly_type}", service=service_name
+                app_name, level, f"anomaly_{anomaly_type}", service=service_name, host=host
             )
 
     def handle_anomaly_alert(
@@ -500,7 +521,9 @@ class AlertEngine:
         container_name: str = "",
         now_mono: Optional[float] = None,
         now_utc: Optional[datetime] = None,
+        host_name: str = "",
     ) -> bool:
+        host = (host_name or self.config.host_name or "VPS").strip()
         svc = (service_name or app_name).strip()
         ts_utc = now_utc or datetime.now(timezone.utc)
         sanitized_body = sanitize_sensitive_data(summary_text)
@@ -511,6 +534,7 @@ class AlertEngine:
             ts=ts_utc,
             sample=sanitized_body,
             service_name=svc,
+            host_name=host,
         )
 
         if not self.telegram_enabled or not fingerprint:
@@ -518,9 +542,9 @@ class AlertEngine:
 
         mono = time.monotonic() if now_mono is None else now_mono
         rule = self.storage.get_effective_rule(
-            app_name, fingerprint, now_utc=ts_utc, service_name=svc
+            app_name, fingerprint, now_utc=ts_utc, service_name=svc, host_name=host
         )
-        key = (app_name, svc, fingerprint)
+        key = (host, app_name, svc, fingerprint)
         with self._lock:
             if rule is not None and rule["action"] in {"ignore", "snooze"}:
                 return False
@@ -544,6 +568,7 @@ class AlertEngine:
                 fingerprint=fingerprint,
                 level=level,
                 sanitized_body=sanitized_body,
+                host_name=host,
             )
             return True
 
@@ -562,6 +587,7 @@ class AlertEngine:
                     fingerprint=fingerprint,
                     level=level,
                     sanitized_body=sanitized_body,
+                    host_name=host,
                 )
             except Exception as exc:
                 _stderr(f"Erro no worker de anomalia ({fingerprint}): {exc}")

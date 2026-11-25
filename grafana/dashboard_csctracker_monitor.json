@@ -89,7 +89,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max(monitor_monitored_containers)",
+          "expr": "sum(max by (host) (monitor_monitored_containers{host=~\"$host\"}))",
           "refId": "A"
         }
       ],
@@ -147,7 +147,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(rate(monitor_logs_total{app=~\"$app\",service=~\"$service\"}[5m])) * 60",
+          "expr": "sum(rate(monitor_logs_total{host=~\"$host\",app=~\"$app\",service=~\"$service\"}[5m])) * 60",
           "refId": "A"
         }
       ],
@@ -213,7 +213,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(increase(monitor_logs_total{app=~\"$app\",service=~\"$service\",level=~\"ERROR|CRITICAL\"}[$__range])) or vector(0)",
+          "expr": "sum(increase(monitor_logs_total{host=~\"$host\",app=~\"$app\",service=~\"$service\",level=~\"ERROR|CRITICAL\"}[$__range])) or vector(0)",
           "refId": "A"
         }
       ],
@@ -280,7 +280,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "100 * ((sum(rate(monitor_http_requests_total{app=~\"$app\",service=~\"$service\",status_class=\"5xx\"}[5m])) or vector(0)) / clamp_min(sum(rate(monitor_http_requests_total{app=~\"$app\",service=~\"$service\"}[5m])), 1e-9))",
+          "expr": "100 * ((sum(rate(monitor_http_requests_total{host=~\"$host\",app=~\"$app\",service=~\"$service\",status_class=\"5xx\"}[5m])) or vector(0)) / clamp_min(sum(rate(monitor_http_requests_total{host=~\"$host\",app=~\"$app\",service=~\"$service\"}[5m])), 1e-9))",
           "refId": "A"
         }
       ],
@@ -346,7 +346,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(monitor_http_request_duration_seconds_bucket{app=~\"$app\",service=~\"$service\"}[5m])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(monitor_http_request_duration_seconds_bucket{host=~\"$host\",app=~\"$app\",service=~\"$service\"}[5m])))",
           "refId": "A"
         }
       ],
@@ -408,7 +408,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(increase(monitor_alerts_sent_total{app=~\"$app\",service=~\"$service\"}[$__range])) or vector(0)",
+          "expr": "sum(increase(monitor_alerts_sent_total{host=~\"$host\",app=~\"$app\",service=~\"$service\"}[$__range])) or vector(0)",
           "refId": "A"
         }
       ],
@@ -554,7 +554,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (level) (rate(monitor_logs_total{app=~\"$app\",service=~\"$service\"}[5m])) * 60",
+          "expr": "sum by (level) (rate(monitor_logs_total{host=~\"$host\",app=~\"$app\",service=~\"$service\"}[5m])) * 60",
           "legendFormat": "{{level}}",
           "refId": "A",
           "range": true
@@ -614,7 +614,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (app, service) (rate(monitor_logs_total{app=~\"$app\",service=~\"$service\",level=~\"ERROR|CRITICAL\"}[5m])) * 60",
+          "expr": "sum by (app, service) (rate(monitor_logs_total{host=~\"$host\",app=~\"$app\",service=~\"$service\",level=~\"ERROR|CRITICAL\"}[5m])) * 60",
           "legendFormat": "{{app}} ({{service}})",
           "refId": "A",
           "range": true
@@ -682,7 +682,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (service, status_class) (rate(monitor_http_requests_total{app=~\"$app\",service=~\"$service\"}[5m]))",
+          "expr": "sum by (service, status_class) (rate(monitor_http_requests_total{host=~\"$host\",app=~\"$app\",service=~\"$service\"}[5m]))",
           "legendFormat": "{{service}} [{{status_class}}]",
           "refId": "A",
           "range": true
@@ -738,7 +738,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.95, sum by (le, app, service) (rate(monitor_http_request_duration_seconds_bucket{app=~\"$app\",service=~\"$service\"}[5m])))",
+          "expr": "histogram_quantile(0.95, sum by (le, app, service) (rate(monitor_http_request_duration_seconds_bucket{host=~\"$host\",app=~\"$app\",service=~\"$service\"}[5m])))",
           "legendFormat": "{{app}} ({{service}})",
           "refId": "A",
           "range": true
@@ -840,7 +840,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "topk(15, sum by (app, service, method, path) (increase(monitor_http_request_duration_seconds_sum{app=~\"$app\",service=~\"$service\"}[$__range])) / clamp_min(sum by (app, service, method, path) (increase(monitor_http_request_duration_seconds_count{app=~\"$app\",service=~\"$service\"}[$__range])), 1))",
+          "expr": "topk(15, sum by (app, service, method, path) (increase(monitor_http_request_duration_seconds_sum{host=~\"$host\",app=~\"$app\",service=~\"$service\"}[$__range])) / clamp_min(sum by (app, service, method, path) (increase(monitor_http_request_duration_seconds_count{host=~\"$host\",app=~\"$app\",service=~\"$service\"}[$__range])), 1))",
           "format": "table",
           "instant": true,
           "refId": "A"
@@ -850,7 +850,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.95, sum by (le, app, service, method, path) (increase(monitor_http_request_duration_seconds_bucket{app=~\"$app\",service=~\"$service\"}[$__range])))",
+          "expr": "histogram_quantile(0.95, sum by (le, app, service, method, path) (increase(monitor_http_request_duration_seconds_bucket{host=~\"$host\",app=~\"$app\",service=~\"$service\"}[$__range])))",
           "format": "table",
           "instant": true,
           "refId": "B"
@@ -860,7 +860,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (app, service, method, path) (increase(monitor_http_request_duration_seconds_count{app=~\"$app\",service=~\"$service\"}[$__range]))",
+          "expr": "sum by (app, service, method, path) (increase(monitor_http_request_duration_seconds_count{host=~\"$host\",app=~\"$app\",service=~\"$service\"}[$__range]))",
           "format": "table",
           "instant": true,
           "refId": "C"
@@ -949,7 +949,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "topk(10, sum by (app, service) (increase(monitor_logs_total{app=~\"$app\",service=~\"$service\",level=~\"ERROR|CRITICAL\"}[$__range])) > 0)",
+          "expr": "topk(10, sum by (app, service) (increase(monitor_logs_total{host=~\"$host\",app=~\"$app\",service=~\"$service\",level=~\"ERROR|CRITICAL\"}[$__range])) > 0)",
           "instant": true,
           "legendFormat": "{{app}} ({{service}})",
           "refId": "A"
@@ -1021,7 +1021,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (service, event) (increase(monitor_docker_events_total{app=~\"$app\",service=~\"$service\"}[5m])) > 0",
+          "expr": "sum by (service, event) (increase(monitor_docker_events_total{host=~\"$host\",app=~\"$app\",service=~\"$service\"}[5m])) > 0",
           "legendFormat": "{{service}} - {{event}}",
           "refId": "A",
           "range": true
@@ -1081,7 +1081,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (service, level, reason) (increase(monitor_alerts_sent_total{app=~\"$app\",service=~\"$service\"}[5m])) > 0",
+          "expr": "sum by (service, level, reason) (increase(monitor_alerts_sent_total{host=~\"$host\",app=~\"$app\",service=~\"$service\"}[5m])) > 0",
           "legendFormat": "{{service}} [{{level}}] ({{reason}})",
           "refId": "A",
           "range": true
@@ -1141,7 +1141,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (service, type) (increase(monitor_anomalies_total{app=~\"$app\",service=~\"$service\"}[5m])) > 0",
+          "expr": "sum by (service, type) (increase(monitor_anomalies_total{host=~\"$host\",app=~\"$app\",service=~\"$service\"}[5m])) > 0",
           "legendFormat": "{{service}} [{{type}}]",
           "refId": "A",
           "range": true
@@ -1210,7 +1210,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "100 * ((sum(rate(monitor_http_requests_total{app=~\"$app\",service=~\"$service\",status_class=\"4xx\"}[5m])) or vector(0)) / clamp_min(sum(rate(monitor_http_requests_total{app=~\"$app\",service=~\"$service\"}[5m])), 1e-9))",
+          "expr": "100 * ((sum(rate(monitor_http_requests_total{host=~\"$host\",app=~\"$app\",service=~\"$service\",status_class=\"4xx\"}[5m])) or vector(0)) / clamp_min(sum(rate(monitor_http_requests_total{host=~\"$host\",app=~\"$app\",service=~\"$service\"}[5m])), 1e-9))",
           "refId": "A"
         }
       ],
@@ -1266,7 +1266,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "topk(15, sum by (app, service, method, path, status) (increase(monitor_http_requests_total{app=~\"$app\",service=~\"$service\",status_class=~\"4xx|5xx\"}[$__range])) > 0)",
+          "expr": "topk(15, sum by (app, service, method, path, status) (increase(monitor_http_requests_total{host=~\"$host\",app=~\"$app\",service=~\"$service\",status_class=~\"4xx|5xx\"}[$__range])) > 0)",
           "format": "table",
           "instant": true,
           "refId": "A"
@@ -1292,6 +1292,85 @@
         }
       ],
       "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [
+            {
+              "options": {
+                "0": {
+                  "color": "red",
+                  "index": 1,
+                  "text": "DOWN"
+                },
+                "1": {
+                  "color": "green",
+                  "index": 0,
+                  "text": "UP"
+                }
+              },
+              "type": "value"
+            }
+          ],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
+              }
+            ]
+          },
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 24,
+        "x": 0,
+        "y": 54
+      },
+      "id": 18,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value_and_name"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max by (host) (monitor_host_up{host=~\"$host\"})",
+          "legendFormat": "{{host}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Status dos Hosts Monitorados",
+      "type": "stat"
     }
   ],
   "refresh": "30s",
@@ -1328,16 +1407,16 @@
           "type": "prometheus",
           "uid": "${datasource}"
         },
-        "definition": "label_values(monitor_logs_total, app)",
+        "definition": "label_values(monitor_logs_total, host)",
         "hide": 0,
         "includeAll": true,
-        "label": "App",
+        "label": "Host",
         "multi": true,
-        "name": "app",
+        "name": "host",
         "options": [],
         "query": {
           "qryType": 1,
-          "query": "label_values(monitor_logs_total, app)"
+          "query": "label_values(monitor_logs_total, host)"
         },
         "refresh": 2,
         "sort": 1,
@@ -1354,7 +1433,33 @@
           "type": "prometheus",
           "uid": "${datasource}"
         },
-        "definition": "label_values(monitor_logs_total{app=~\"$app\"}, service)",
+        "definition": "label_values(monitor_logs_total{host=~\"$host\"}, app)",
+        "hide": 0,
+        "includeAll": true,
+        "label": "App",
+        "multi": true,
+        "name": "app",
+        "options": [],
+        "query": {
+          "qryType": 1,
+          "query": "label_values(monitor_logs_total{host=~\"$host\"}, app)"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": "All",
+          "value": "$__all"
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "definition": "label_values(monitor_logs_total{host=~\"$host\",app=~\"$app\"}, service)",
         "hide": 0,
         "includeAll": true,
         "label": "Serviço",
@@ -1363,7 +1468,7 @@
         "options": [],
         "query": {
           "qryType": 1,
-          "query": "label_values(monitor_logs_total{app=~\"$app\"}, service)"
+          "query": "label_values(monitor_logs_total{host=~\"$host\",app=~\"$app\"}, service)"
         },
         "refresh": 2,
         "sort": 1,

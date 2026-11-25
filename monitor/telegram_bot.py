@@ -13,6 +13,7 @@ from monitor.storage import MonitorStorage
 
 _FP_RE = re.compile(r"\bfp:([0-9a-fA-F]{6,32})\b")
 _SVC_RE = re.compile(r"\bsvc:([^\s|]+)")
+_HOST_RE = re.compile(r"\bhost:([^\s|]+)")
 
 
 def _stderr(msg: str) -> None:
@@ -32,6 +33,13 @@ def extract_alert_metadata(reply_text: Optional[str]) -> Optional[Tuple[str, str
     return f"fp:{fp_match.group(1)}", svc_match.group(1).strip()
 
 
+def extract_alert_host(reply_text: Optional[str]) -> str:
+    if not reply_text:
+        return ""
+    host_match = _HOST_RE.search(reply_text)
+    return host_match.group(1).strip() if host_match else ""
+
+
 class TelegramBot:
     """Single Telegram polling listener for alert replies, commands, and NL queries."""
 
@@ -42,12 +50,14 @@ class TelegramBot:
         ai_provider: AIProvider,
         get_monitored_count: Optional[Callable[[], int]] = None,
         get_recent_anomalies: Optional[Callable[[], list]] = None,
+        get_hosts_status: Optional[Callable[[], list]] = None,
     ):
         self.config = config
         self.storage = storage
         self.ai_provider = ai_provider
         self.get_monitored_count = get_monitored_count or (lambda: 0)
         self.get_recent_anomalies = get_recent_anomalies or (lambda: [])
+        self.get_hosts_status = get_hosts_status or (lambda: [])
 
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -132,11 +142,13 @@ class TelegramBot:
             meta = extract_alert_metadata(reply_to.get("text"))
             if meta is not None:
                 fp, app_name = meta
+                alert_raw = str(reply_to.get("text") or "")
                 return self._handle_alert_reply(
-                    alert_text=str(reply_to.get("text") or ""),
+                    alert_text=alert_raw,
                     user_reply=text,
                     fingerprint=fp,
                     app_name=app_name,
+                    host_name=extract_alert_host(alert_raw),
                 )
 
         if text.startswith("/"):
@@ -152,7 +164,12 @@ class TelegramBot:
         return html.escape(answer, quote=False)
 
     def _handle_alert_reply(
-        self, alert_text: str, user_reply: str, fingerprint: str, app_name: str
+        self,
+        alert_text: str,
+        user_reply: str,
+        fingerprint: str,
+        app_name: str,
+        host_name: str = "",
     ) -> str:
         parsed = self.ai_provider.parse_rule_command(alert_text, user_reply)
         if parsed is None:
@@ -164,18 +181,37 @@ class TelegramBot:
 
         action = parsed["action"]
         scope = parsed["scope"]
-        target_svc = "global" if scope == "global" else app_name
+        if scope == "host_service" and not host_name:
+            scope = "service"
+
+        if scope == "global":
+            target_svc = "global"
+            target_host = "*"
+        elif scope == "service":
+            target_svc = app_name
+            target_host = "*"
+        else:
+            target_svc = app_name
+            target_host = host_name
+
+        scope_label = (
+            f"{target_host} / {target_svc}"
+            if scope == "host_service"
+            else target_svc
+        )
 
         if action == "remove":
-            deleted = self.storage.delete_rule(scope, target_svc, fingerprint)
+            deleted = self.storage.delete_rule(
+                scope, target_svc, fingerprint, host_name=target_host
+            )
             if deleted:
                 return (
                     f"✅ Regra removida para <code>{html.escape(fingerprint)}</code> "
-                    f"({html.escape(target_svc)})."
+                    f"({html.escape(scope_label)})."
                 )
             return (
                 f"ℹ️ Nenhuma regra ativa encontrada para <code>{html.escape(fingerprint)}</code> "
-                f"({html.escape(target_svc)})."
+                f"({html.escape(scope_label)})."
             )
 
         self.storage.upsert_rule(
@@ -188,6 +224,7 @@ class TelegramBot:
             cooldown_minutes=parsed.get("cooldown_minutes"),
             expires_at=parsed.get("expires_at"),
             reason=parsed.get("reason"),
+            host_name=target_host,
         )
 
         extra = ""
@@ -198,7 +235,7 @@ class TelegramBot:
 
         return (
             f"✅ Regra <b>{html.escape(action)}</b> aplicada em "
-            f"<code>{html.escape(target_svc)}</code> para "
+            f"<code>{html.escape(scope_label)}</code> para "
             f"<code>{html.escape(fingerprint)}</code>{html.escape(extra)}."
         )
 
@@ -221,6 +258,8 @@ class TelegramBot:
             )
 
         if cmd == "/status":
+            hosts = self.get_hosts_status() or []
+            multi_host = len(hosts) > 1
             summary = self.storage.get_status_summary(hours=24)
             rules = self.storage.list_active_rules()
             levels = summary["levels"]
@@ -229,6 +268,12 @@ class TelegramBot:
                 f"🐳 Containers monitorados: <b>{self.get_monitored_count()}</b> | Regras ativas: <b>{len(rules)}</b>",
                 f"📝 Logs: ERROR={levels.get('ERROR', 0)} | CRITICAL={levels.get('CRITICAL', 0)} | WARN={levels.get('WARNING', 0)} | INFO={levels.get('INFO', 0)}",
             ]
+            if hosts:
+                hosts_txt = ", ".join(
+                    f"{h['host_name']}={'UP' if h['online'] else 'DOWN'}({h['monitored_containers']})"
+                    for h in hosts
+                )
+                lines.append(f"🖥️ Hosts: <code>{html.escape(hosts_txt)}</code>")
             http_sum = summary.get("http_status") or {}
             if http_sum.get("total_requests", 0) > 0:
                 cls = http_sum.get("classes") or {}
@@ -246,6 +291,9 @@ class TelegramBot:
                         if svc and svc != app_row["app_name"]
                         else app_row["app_name"]
                     )
+                    h_row = app_row.get("host_name") or ""
+                    if multi_host and h_row:
+                        label = f"[{h_row}] {label}"
                     lines.append(
                         f"• <code>{html.escape(label)}</code>: "
                         f"{app_row['errors']} erros / {app_row['total']} logs"
@@ -258,6 +306,7 @@ class TelegramBot:
             return "\n".join(lines)
 
         if cmd == "/erros":
+            multi_host = len(self.get_hosts_status() or []) > 1
             rows = self.storage.get_top_errors(hours=24, match_any=arg, limit=8)
             if not rows:
                 suffix = f" para <code>{html.escape(arg)}</code>" if arg else ""
@@ -271,6 +320,9 @@ class TelegramBot:
                     if svc and svc != row["app_name"]
                     else row["app_name"]
                 )
+                h_row = row.get("host_name") or ""
+                if multi_host and h_row:
+                    label = f"[{h_row}] {label}"
                 lines.append(
                     f"• <b>{row['count']}x</b> [{html.escape(row['level'])}] "
                     f"<code>{html.escape(label)}</code> "
@@ -280,6 +332,7 @@ class TelegramBot:
             return "\n".join(lines)
 
         if cmd == "/lentos":
+            multi_host = len(self.get_hosts_status() or []) > 1
             rows = self.storage.get_slowest_endpoints(hours=24, match_any=arg, limit=8)
             if not rows:
                 suffix = f" para <code>{html.escape(arg)}</code>" if arg else ""
@@ -292,6 +345,9 @@ class TelegramBot:
                     if svc and svc != row["app_name"]
                     else row["app_name"]
                 )
+                h_row = row.get("host_name") or ""
+                if multi_host and h_row:
+                    label = f"[{h_row}] {label}"
                 lines.append(
                     f"• <code>{html.escape(label)}</code> "
                     f"<b>{html.escape(row['method'])} {html.escape(row['path'])}</b>\n"
@@ -312,14 +368,21 @@ class TelegramBot:
                     detail = f" até {r['expires_at']}"
                 elif r["action"] == "threshold":
                     detail = f" ({r['threshold']}x/{r['window_minutes']}m)"
+                r_host = r.get("host_name") or "*"
+                target_label = (
+                    f"[{r_host}] {r['service_name']}"
+                    if r.get("scope") == "host_service" and r_host not in {"*", ""}
+                    else r["service_name"]
+                )
                 lines.append(
                     f"• <b>{html.escape(r['action'])}</b> "
-                    f"<code>{html.escape(r['service_name'])}</code> "
+                    f"<code>{html.escape(target_label)}</code> "
                     f"<code>{html.escape(r['fingerprint'])}</code>{html.escape(detail)}"
                 )
             return "\n".join(lines)
 
         if cmd == "/anomalias":
+            multi_host = len(self.get_hosts_status() or []) > 1
             anomalies = self.get_recent_anomalies() or []
             if arg:
                 needle = arg.strip().lower()
@@ -328,6 +391,7 @@ class TelegramBot:
                     for a in anomalies
                     if str(a.get("app_name", "")).lower() == needle
                     or str(a.get("service_name", "")).lower() == needle
+                    or str(a.get("host_name", "")).lower() == needle
                 ]
             if not anomalies:
                 suffix = f" para <code>{html.escape(arg)}</code>" if arg else ""
@@ -336,7 +400,10 @@ class TelegramBot:
             for a in anomalies[:10]:
                 app_n = str(a.get("app_name") or "")
                 svc_n = str(a.get("service_name") or "")
+                h_n = str(a.get("host_name") or "")
                 label = f"{app_n} ({svc_n})" if svc_n and svc_n != app_n else app_n
+                if multi_host and h_n:
+                    label = f"[{h_n}] {label}"
                 lines.append(
                     f"• <b>[{html.escape(str(a.get('type', '')))}]</b> "
                     f"<code>{html.escape(label)}</code> "
@@ -346,6 +413,7 @@ class TelegramBot:
             return "\n".join(lines)
 
         if cmd == "/http":
+            multi_host = len(self.get_hosts_status() or []) > 1
             http_sum = self.storage.get_http_status_summary(hours=24, match_any=arg)
             total_reqs = http_sum.get("total_requests", 0)
             if total_reqs == 0:
@@ -376,6 +444,9 @@ class TelegramBot:
                         if svc and svc != ep["app_name"]
                         else ep["app_name"]
                     )
+                    h_ep = ep.get("host_name") or ""
+                    if multi_host and h_ep:
+                        label = f"[{h_ep}] {label}"
                     ep_codes = ", ".join(
                         f"{k}:{v}" for k, v in list((ep.get("codes") or {}).items())[:4]
                     )

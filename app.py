@@ -12,7 +12,7 @@ from monitor.ai_provider import build_ai_provider
 from monitor.alert_engine import AlertEngine
 from monitor.anomaly_detector import AnomalyDetector
 from monitor.config import MonitorConfig
-from monitor.docker_watcher import DockerWatcher
+from monitor.docker_watcher import MultiHostDockerWatcher
 from monitor.metrics import MonitorMetrics
 from monitor.storage import MonitorStorage
 from monitor.telegram_bot import TelegramBot
@@ -54,7 +54,10 @@ def _bounded_int_arg(name: str, default: int, minimum: int, maximum: int) -> int
 def health_check():
     watcher = _runtime.get("watcher")
     count = watcher.get_monitored_count() if watcher is not None else 0
-    return jsonify({"status": "UP", "monitored_containers": count}), 200
+    payload = {"status": "UP", "monitored_containers": count}
+    if watcher is not None and hasattr(watcher, "get_hosts_status"):
+        payload["hosts"] = watcher.get_hosts_status()
+    return jsonify(payload), 200
 
 
 @app.route("/stats", methods=["GET"])
@@ -67,10 +70,19 @@ def get_stats():
     service_filter = (
         raw_svc.strip() if isinstance(raw_svc, str) and raw_svc.strip() else None
     )
+    raw_host = request.args.get("host")
+    host_filter = (
+        raw_host.strip() if isinstance(raw_host, str) and raw_host.strip() else None
+    )
 
     watcher = _runtime.get("watcher")
     storage = _runtime.get("storage")
     count = watcher.get_monitored_count() if watcher is not None else 0
+    hosts_status = (
+        watcher.get_hosts_status()
+        if watcher is not None and hasattr(watcher, "get_hosts_status")
+        else []
+    )
 
     if storage is None:
         return (
@@ -79,8 +91,10 @@ def get_stats():
                     "status": "UP",
                     "monitored_containers": count,
                     "hours": hours,
+                    "host_filter": host_filter,
                     "app_filter": app_filter,
                     "service_filter": service_filter,
+                    "hosts": hosts_status,
                     "summary": {
                         "hours": hours,
                         "levels": {},
@@ -112,42 +126,51 @@ def get_stats():
         )
 
     detector = _runtime.get("anomaly_detector")
+    recent_anoms = detector.get_recent_anomalies() if detector is not None else []
+    if host_filter:
+        recent_anoms = [
+            a for a in recent_anoms if str(a.get("host_name", "")).lower() == host_filter.lower()
+        ]
     return (
         jsonify(
             {
                 "status": "UP",
                 "monitored_containers": count,
                 "hours": hours,
+                "host_filter": host_filter,
                 "app_filter": app_filter,
                 "service_filter": service_filter,
-                "summary": storage.get_status_summary(hours=hours),
+                "hosts": hosts_status,
+                "summary": storage.get_status_summary(hours=hours, host_name=host_filter),
                 "top_errors": storage.get_top_errors(
                     hours=hours,
                     app_name=app_filter,
                     service_name=service_filter,
+                    host_name=host_filter,
                     limit=limit,
                 ),
                 "slowest_endpoints": storage.get_slowest_endpoints(
                     hours=hours,
                     app_name=app_filter,
                     service_name=service_filter,
+                    host_name=host_filter,
                     limit=limit,
                 ),
                 "http_status_summary": storage.get_http_status_summary(
                     hours=hours,
                     app_name=app_filter,
                     service_name=service_filter,
+                    host_name=host_filter,
                 ),
                 "http_error_endpoints": storage.get_http_error_endpoints(
                     hours=hours,
                     app_name=app_filter,
                     service_name=service_filter,
+                    host_name=host_filter,
                     limit=limit,
                 ),
                 "active_rules": storage.list_active_rules(),
-                "recent_anomalies": (
-                    detector.get_recent_anomalies() if detector is not None else []
-                ),
+                "recent_anomalies": recent_anoms,
             }
         ),
         200,
@@ -164,7 +187,9 @@ def start_background_services(
 
         cfg = config or MonitorConfig.from_env()
         storage = MonitorStorage(
-            db_path=cfg.db_path, retention_days=cfg.retention_days
+            db_path=cfg.db_path,
+            retention_days=cfg.retention_days,
+            default_host=cfg.host_name,
         )
         ai_provider = build_ai_provider(cfg)
         alert_engine = AlertEngine(
@@ -173,7 +198,7 @@ def start_background_services(
             ai_provider=ai_provider,
             metrics=monitor_metrics,
         )
-        watcher = DockerWatcher(
+        watcher = MultiHostDockerWatcher(
             config=cfg,
             storage=storage,
             metrics=monitor_metrics,
@@ -194,6 +219,7 @@ def start_background_services(
             ai_provider=ai_provider,
             get_monitored_count=watcher.get_monitored_count,
             get_recent_anomalies=anomaly_detector.get_recent_anomalies,
+            get_hosts_status=watcher.get_hosts_status,
         )
         stop_event = threading.Event()
 

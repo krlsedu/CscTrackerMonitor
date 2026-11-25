@@ -26,7 +26,11 @@ Serviço em Python 3.15 baseado em `csctracker-py-core` (`Starter` + Flask + Wai
 | Variável | Padrão | Descrição |
 | :--- | :--- | :--- |
 | `PORT` | `5000` | Porta do servidor HTTP Waitress (`/metrics`, `/health`). |
-| `DOCKER_SOCKET_URL` | `unix:///var/run/docker.sock` | URL do socket Docker. |
+| `MONITOR_HOST_NAME` | `VPS` | Nome do host local exibido nos alertas, métricas e SQLite. |
+| `DOCKER_SOCKET_URL` | `unix:///var/run/docker.sock` | URL do socket Docker local. |
+| `MONITOR_REMOTE_HOSTS` | `""` | Hosts remotos no padrão Dozzle (`tcp://ip:7007\|Nome,tcp://...`). |
+| `MONITOR_REMOTE_DOCKER_TIMEOUT` | `15` | Timeout (s) para conexões Docker remotas via Tailscale. |
+| `MONITOR_HOST_OFFLINE_MINUTES` | `3` | Minutos offline para disparar alerta `host_offline` no Telegram. |
 | `MONITOR_OPT_OUT_LABEL` | `logmonitor.enabled` | Label opt-out (`<label>=false`). |
 | `MONITOR_EXCLUDE_CONTAINERS` | `""` | Lista separada por vírgula de padrões/nomes ignorados. |
 | `MONITOR_DB_PATH` | `/app/data/monitor.db` | Caminho do banco SQLite WAL. |

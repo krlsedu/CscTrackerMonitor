@@ -147,7 +147,7 @@ class TestDockerWatcher(unittest.TestCase):
         # Prometheus and Telegram only received the post-boot ERROR (no alert storm)
         prom_out = self.metrics.render_prometheus().decode("utf-8")
         self.assertIn(
-            'monitor_logs_total{app="CscTrackerBff",container="bff-1",level="ERROR",service="bff"} 1.0',
+            'monitor_logs_total{app="CscTrackerBff",container="bff-1",host="VPS",level="ERROR",service="bff"} 1.0',
             prom_out,
         )
         self.assertEqual(mock_post.call_count, 1)
