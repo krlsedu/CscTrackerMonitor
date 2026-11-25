@@ -422,7 +422,11 @@ class DockerWatcher:
         checkpoint_ns: int,
     ) -> None:
         parsed, is_json = parse_log_line(
-            raw_line, default_app, cname, service_name=default_app
+            raw_line,
+            default_app,
+            cname,
+            service_name=default_app,
+            http_5xx_as_error=self.config.http_5xx_as_error,
         )
         if checkpoint_ns > 0 and parsed.ts_ns <= checkpoint_ns:
             return

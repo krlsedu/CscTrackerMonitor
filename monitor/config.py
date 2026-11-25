@@ -75,6 +75,7 @@ class MonitorConfig:
     max_backfill_hours: int = 24
     multiline_timeout_ms: int = 350
     max_path_cardinality: int = 200
+    http_5xx_as_error: bool = False
     telegram_token: str = ""
     telegram_chat_id: str = ""
     telegram_allowed_user_ids: FrozenSet[str] = field(default_factory=frozenset)
@@ -147,6 +148,7 @@ class MonitorConfig:
             max_path_cardinality=_get_int_env(
                 "MONITOR_MAX_PATH_CARDINALITY", 200, minimum=10
             ),
+            http_5xx_as_error=_get_bool_env("HTTP_5XX_AS_ERROR", False),
             telegram_token=telegram_token,
             telegram_chat_id=_get_str_env("TELEGRAM_MONITOR_CHAT_ID"),
             telegram_allowed_user_ids=_get_csv_set("TELEGRAM_ALLOWED_USER_IDS"),

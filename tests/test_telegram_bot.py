@@ -59,6 +59,9 @@ class TestTelegramBot(unittest.TestCase):
         self.storage.record_http(
             now, "CscTrackerBff", HttpMetric("POST", "/analyze", 200, 1.25)
         )
+        self.storage.record_http(
+            now, "CscTrackerBff", HttpMetric("GET", "/auth", 401, 0.01)
+        )
         self.storage.upsert_rule("service", "CscTrackerBff", "fp:deadbeef1111", "ignore")
 
         status_reply = self.bot.process_message(
@@ -66,6 +69,7 @@ class TestTelegramBot(unittest.TestCase):
         )
         self.assertIn("Containers monitorados: <b>5</b>", status_reply)
         self.assertIn("ERROR=1", status_reply)
+        self.assertIn("4xx=1", status_reply)
 
         err_reply = self.bot.process_message(
             {"chat": {"id": -100123}, "from": {"id": 42}, "text": "/erros CscTrackerBff"}
@@ -77,6 +81,15 @@ class TestTelegramBot(unittest.TestCase):
         )
         self.assertIn("POST /analyze", slow_reply)
         self.assertIn("1.250s", slow_reply)
+        self.assertIn("4xx=", slow_reply)
+
+        http_reply = self.bot.process_message(
+            {"chat": {"id": -100123}, "from": {"id": 42}, "text": "/http CscTrackerBff"}
+        )
+        self.assertIn("Status HTTP", http_reply)
+        self.assertIn("4xx=1", http_reply)
+        self.assertIn("401: 1", http_reply)
+        self.assertIn("GET /auth", http_reply)
 
         rules_reply = self.bot.process_message(
             {"chat": {"id": -100123}, "from": {"id": 42}, "text": "/regras"}

@@ -307,30 +307,59 @@ def _extract_json_level(data: dict) -> str:
     return "INFO"
 
 
+_ACCESS_LOG_RE = re.compile(
+    r'"(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+([^\s"]+)\s+HTTP/\d(?:\.\d)?"\s+(\d{3})\b',
+    re.IGNORECASE,
+)
+_TEXT_DURATION_RE = re.compile(
+    r"\b(?:request_time|rt|duration|elapsed)\s*=\s*([0-9]+(?:\.[0-9]+)?\s*(?:ns|us|µs|ms|s)?)",
+    re.IGNORECASE,
+)
+
+
 def _extract_http_metric(data: dict) -> Optional[HttpMetric]:
-    method = data.get("method")
-    path = data.get("path")
-    status_raw = data.get("status")
-    if not method or not path or status_raw is None:
+    method = data.get("method") or data.get("http_method") or data.get("httpMethod")
+    path = (
+        data.get("path")
+        or data.get("uri")
+        or data.get("url")
+        or data.get("request_path")
+        or data.get("requestPath")
+    )
+    status_raw = None
+    for key in ("status", "status_code", "statusCode", "http_status", "httpStatus"):
+        if data.get(key) is not None:
+            status_raw = data.get(key)
+            break
+    if not method or not path or status_raw is None or isinstance(status_raw, bool):
         return None
     try:
         status = int(status_raw)
     except (TypeError, ValueError):
         return None
+    if status < 100 or status > 599:
+        return None
 
-    duration_raw = (
-        data.get("duration")
-        if data.get("duration") is not None
-        else data.get("duration_ms")
-    )
-    if duration_raw is None:
-        duration_raw = data.get("latency")
-    duration_seconds = parse_duration_seconds(duration_raw)
-    if duration_seconds is None and data.get("duration_ms") is not None:
-        try:
-            duration_seconds = float(data["duration_ms"]) / 1000.0
-        except (TypeError, ValueError):
-            duration_seconds = None
+    duration_seconds = None
+    for key in ("duration", "latency", "response_time", "responseTime"):
+        if data.get(key) is not None:
+            duration_seconds = parse_duration_seconds(data.get(key))
+            if duration_seconds is not None:
+                break
+    if duration_seconds is None:
+        for ms_key in ("duration_ms", "response_time_ms"):
+            raw_ms = data.get(ms_key)
+            if raw_ms is not None and not isinstance(raw_ms, bool):
+                duration_seconds = parse_duration_seconds(raw_ms)
+                if isinstance(raw_ms, (int, float)) or (
+                    isinstance(raw_ms, str) and raw_ms.strip().replace(".", "", 1).isdigit()
+                ):
+                    try:
+                        duration_seconds = float(raw_ms) / 1000.0
+                    except (TypeError, ValueError):
+                        pass
+                if duration_seconds is not None:
+                    break
 
     return HttpMetric(
         method=str(method).strip().upper(),
@@ -340,13 +369,54 @@ def _extract_http_metric(data: dict) -> Optional[HttpMetric]:
     )
 
 
+def _extract_http_metric_from_text(line: str) -> Optional[HttpMetric]:
+    if not line:
+        return None
+    match = _ACCESS_LOG_RE.search(line)
+    if not match:
+        return None
+    method, raw_path, status_str = match.groups()
+    try:
+        status = int(status_str)
+    except ValueError:
+        return None
+    if status < 100 or status > 599:
+        return None
+
+    duration_seconds = None
+    dur_match = _TEXT_DURATION_RE.search(line)
+    if dur_match:
+        duration_seconds = parse_duration_seconds(dur_match.group(1))
+
+    return HttpMetric(
+        method=method.strip().upper(),
+        path=normalize_http_path(raw_path),
+        status=status,
+        duration_seconds=duration_seconds,
+    )
+
+
 def _format_json_message(data: dict, fallback: str) -> str:
     msg = data.get("message") or data.get("msg") or ""
     exc = data.get("exc_info") or data.get("exception") or data.get("traceback") or ""
-    method = data.get("method")
-    path = data.get("path")
-    status = data.get("status")
-    duration = data.get("duration")
+    method = data.get("method") or data.get("http_method") or data.get("httpMethod")
+    path = (
+        data.get("path")
+        or data.get("uri")
+        or data.get("url")
+        or data.get("request_path")
+        or data.get("requestPath")
+    )
+    status = None
+    for key in ("status", "status_code", "statusCode", "http_status", "httpStatus"):
+        if data.get(key) is not None:
+            status = data.get(key)
+            break
+    duration = (
+        data.get("duration")
+        if data.get("duration") is not None
+        else data.get("duration_ms") or data.get("latency")
+    )
 
     parts = []
     if method and path and status is not None:
@@ -368,6 +438,7 @@ def parse_log_line(
     default_app_name: str,
     container_name: str,
     service_name: Optional[str] = None,
+    http_5xx_as_error: bool = False,
 ) -> Tuple[ParsedLogEvent, bool]:
     ts, ts_ns, clean_line = parse_docker_timestamp(raw_line)
     stripped = clean_line.strip()
@@ -387,6 +458,13 @@ def parse_log_line(
             )
             level = _extract_json_level(data)
             http_metric = _extract_http_metric(data)
+            if (
+                http_5xx_as_error
+                and http_metric is not None
+                and http_metric.status >= 500
+                and level in {"INFO", "DEBUG", "TRACE"}
+            ):
+                level = "ERROR"
             message = _format_json_message(data, stripped)
             return (
                 ParsedLogEvent(
@@ -404,6 +482,14 @@ def parse_log_line(
             )
 
     level = guess_log_level(clean_line)
+    http_metric = _extract_http_metric_from_text(clean_line)
+    if (
+        http_5xx_as_error
+        and http_metric is not None
+        and http_metric.status >= 500
+        and level in {"INFO", "DEBUG", "TRACE"}
+    ):
+        level = "ERROR"
     return (
         ParsedLogEvent(
             ts=ts,
@@ -413,7 +499,7 @@ def parse_log_line(
             container_name=container_name,
             message=clean_line,
             service_name=resolved_service,
-            http_metric=None,
+            http_metric=http_metric,
             raw_json=None,
         ),
         False,

@@ -103,6 +103,12 @@ class TestAppStarter(unittest.TestCase):
                         HttpMetric("GET", "/public/ping", 200, 0.15),
                         service_name="bff-externo",
                     )
+                    storage.record_http(
+                        now,
+                        "Bff",
+                        HttpMetric("GET", "/public/bad", 404, 0.01),
+                        service_name="bff-externo",
+                    )
                     storage.record_error(
                         "fp:stat123",
                         "Bff",
@@ -136,12 +142,18 @@ class TestAppStarter(unittest.TestCase):
                     self.assertEqual(
                         payload["top_errors"][0]["service_name"], "bff-externo"
                     )
-                    self.assertEqual(len(payload["slowest_endpoints"]), 1)
+                    self.assertEqual(len(payload["slowest_endpoints"]), 2)
                     self.assertEqual(
                         payload["slowest_endpoints"][0]["service_name"], "bff-externo"
                     )
                     self.assertAlmostEqual(
                         payload["slowest_endpoints"][0]["avg_seconds"], 0.15
+                    )
+                    self.assertEqual(
+                        payload["http_status_summary"]["err_4xx"], 1
+                    )
+                    self.assertEqual(
+                        payload["http_error_endpoints"][0]["path"], "/public/bad"
                     )
                     self.assertEqual(payload["active_rules"], [])
                 finally:

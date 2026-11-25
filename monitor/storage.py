@@ -163,6 +163,32 @@ class MonitorStorage:
                 """
             )
 
+    def _migrate_add_status_code(self, cur: sqlite3.Cursor) -> None:
+        if "status_code" not in self._table_columns(cur, "http_endpoint_stats"):
+            cur.executescript(
+                """
+                CREATE TABLE http_endpoint_stats_new (
+                    bucket_ts TEXT NOT NULL,
+                    app_name TEXT NOT NULL,
+                    service_name TEXT NOT NULL DEFAULT '',
+                    method TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    status_class TEXT NOT NULL,
+                    status_code INTEGER NOT NULL DEFAULT 0,
+                    count INTEGER NOT NULL,
+                    duration_sum REAL NOT NULL,
+                    duration_max REAL NOT NULL,
+                    PRIMARY KEY(bucket_ts, app_name, service_name, method, path, status_class, status_code)
+                );
+                INSERT INTO http_endpoint_stats_new
+                    (bucket_ts, app_name, service_name, method, path, status_class, status_code, count, duration_sum, duration_max)
+                SELECT bucket_ts, app_name, service_name, method, path, status_class, 0, count, duration_sum, duration_max
+                FROM http_endpoint_stats;
+                DROP TABLE http_endpoint_stats;
+                ALTER TABLE http_endpoint_stats_new RENAME TO http_endpoint_stats;
+                """
+            )
+
     def _init_schema(self) -> None:
         with self._db_lock:
             cur = self._conn.cursor()
@@ -225,10 +251,11 @@ class MonitorStorage:
                     method TEXT NOT NULL,
                     path TEXT NOT NULL,
                     status_class TEXT NOT NULL,
+                    status_code INTEGER NOT NULL DEFAULT 0,
                     count INTEGER NOT NULL,
                     duration_sum REAL NOT NULL,
                     duration_max REAL NOT NULL,
-                    PRIMARY KEY(bucket_ts, app_name, service_name, method, path, status_class)
+                    PRIMARY KEY(bucket_ts, app_name, service_name, method, path, status_class, status_code)
                 );
 
                 CREATE TABLE IF NOT EXISTS docker_events (
@@ -244,6 +271,7 @@ class MonitorStorage:
                 """
             )
             self._migrate_add_service_name(cur)
+            self._migrate_add_status_code(cur)
             cur.executescript(
                 """
                 CREATE INDEX IF NOT EXISTS idx_log_buckets_ts ON log_stats_buckets(bucket_ts);
@@ -297,13 +325,15 @@ class MonitorStorage:
         service_name: str = "",
     ) -> None:
         svc = _resolve_svc(app_name, service_name)
+        status_code = int(metric.status)
         key = (
             _minute_bucket(ts),
             app_name,
             svc,
             metric.method,
             metric.path,
-            _status_class(metric.status),
+            _status_class(status_code),
+            status_code,
         )
         dur = metric.duration_seconds if metric.duration_seconds is not None else 0.0
         with self._buf_lock:
@@ -485,16 +515,16 @@ class MonitorStorage:
                     self._conn.executemany(
                         """
                         INSERT INTO http_endpoint_stats
-                            (bucket_ts, app_name, service_name, method, path, status_class, count, duration_sum, duration_max)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(bucket_ts, app_name, service_name, method, path, status_class) DO UPDATE SET
+                            (bucket_ts, app_name, service_name, method, path, status_class, status_code, count, duration_sum, duration_max)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(bucket_ts, app_name, service_name, method, path, status_class, status_code) DO UPDATE SET
                             count = http_endpoint_stats.count + excluded.count,
                             duration_sum = http_endpoint_stats.duration_sum + excluded.duration_sum,
                             duration_max = MAX(http_endpoint_stats.duration_max, excluded.duration_max)
                         """,
                         [
-                            (b_ts, app, svc, method, path, sclass, int(vals[0]), vals[1], vals[2])
-                            for (b_ts, app, svc, method, path, sclass), vals in http_buckets.items()
+                            (b_ts, app, svc, method, path, sclass, scode, int(vals[0]), vals[1], vals[2])
+                            for (b_ts, app, svc, method, path, sclass, scode), vals in http_buckets.items()
                         ],
                     )
 
@@ -764,12 +794,131 @@ class MonitorStorage:
                 (cutoff,),
             ).fetchall()
 
+            http_summary = self._query_http_status_summary_locked(cutoff, "", [])
+
             return {
                 "hours": hours,
                 "levels": levels,
                 "top_apps": [dict(r) for r in app_rows],
                 "docker_events": [dict(r) for r in ev_rows],
+                "http_status": http_summary,
             }
+
+    def _query_http_status_summary_locked(
+        self, cutoff: str, where_sql: str, filter_params: list
+    ) -> dict:
+        class_rows = self._conn.execute(
+            f"""
+            SELECT status_class, SUM(count) AS total
+            FROM http_endpoint_stats
+            WHERE bucket_ts >= ? {where_sql}
+            GROUP BY status_class
+            """,
+            [cutoff, *filter_params],
+        ).fetchall()
+        classes = {r["status_class"]: int(r["total"] or 0) for r in class_rows}
+
+        code_rows = self._conn.execute(
+            f"""
+            SELECT status_code, SUM(count) AS total
+            FROM http_endpoint_stats
+            WHERE bucket_ts >= ? AND status_code > 0 {where_sql}
+            GROUP BY status_code
+            ORDER BY total DESC, status_code ASC
+            """,
+            [cutoff, *filter_params],
+        ).fetchall()
+        codes = {str(int(r["status_code"])): int(r["total"] or 0) for r in code_rows}
+
+        total_reqs = sum(classes.values())
+        return {
+            "total_requests": total_reqs,
+            "classes": classes,
+            "codes": codes,
+            "err_4xx": classes.get("4xx", 0),
+            "err_5xx": classes.get("5xx", 0),
+        }
+
+    def get_http_status_summary(
+        self,
+        hours: int = 24,
+        app_name: Optional[str] = None,
+        service_name: Optional[str] = None,
+        match_any: Optional[str] = None,
+    ) -> dict:
+        self.flush()
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        where_sql, filter_params = self._build_filter_clauses(
+            app_name, service_name, match_any
+        )
+        with self._db_lock:
+            return self._query_http_status_summary_locked(
+                cutoff, where_sql, filter_params
+            )
+
+    def get_http_error_endpoints(
+        self,
+        hours: int = 24,
+        app_name: Optional[str] = None,
+        service_name: Optional[str] = None,
+        match_any: Optional[str] = None,
+        limit: int = 10,
+    ) -> List[dict]:
+        self.flush()
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        where_sql, filter_params = self._build_filter_clauses(
+            app_name, service_name, match_any
+        )
+        with self._db_lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT app_name, service_name, method, path,
+                       SUM(count) AS total_requests,
+                       SUM(duration_sum) / MAX(SUM(count), 1) AS avg_seconds,
+                       MAX(duration_max) AS max_seconds,
+                       SUM(CASE WHEN status_class = '5xx' THEN count ELSE 0 END) AS err_5xx,
+                       SUM(CASE WHEN status_class = '4xx' THEN count ELSE 0 END) AS err_4xx
+                FROM http_endpoint_stats
+                WHERE bucket_ts >= ? {where_sql}
+                GROUP BY app_name, service_name, method, path
+                HAVING err_5xx > 0 OR err_4xx > 0
+                ORDER BY err_5xx DESC, err_4xx DESC, total_requests DESC
+                LIMIT ?
+                """,
+                [cutoff, *filter_params, limit],
+            ).fetchall()
+
+            results = []
+            for r in rows:
+                item = dict(r)
+                code_rows = self._conn.execute(
+                    """
+                    SELECT status_code, SUM(count) AS total
+                    FROM http_endpoint_stats
+                    WHERE bucket_ts >= ?
+                      AND app_name = ? AND service_name = ? AND method = ? AND path = ?
+                      AND status_class IN ('4xx', '5xx') AND status_code > 0
+                    GROUP BY status_code
+                    ORDER BY total DESC, status_code ASC
+                    """,
+                    (
+                        cutoff,
+                        item["app_name"],
+                        item["service_name"],
+                        item["method"],
+                        item["path"],
+                    ),
+                ).fetchall()
+                item["codes"] = {
+                    str(int(cr["status_code"])): int(cr["total"] or 0)
+                    for cr in code_rows
+                }
+                results.append(item)
+            return results
 
     def get_top_errors(
         self,
@@ -820,7 +969,8 @@ class MonitorStorage:
                        SUM(count) AS total_requests,
                        SUM(duration_sum) / MAX(SUM(count), 1) AS avg_seconds,
                        MAX(duration_max) AS max_seconds,
-                       SUM(CASE WHEN status_class = '5xx' THEN count ELSE 0 END) AS err_5xx
+                       SUM(CASE WHEN status_class = '5xx' THEN count ELSE 0 END) AS err_5xx,
+                       SUM(CASE WHEN status_class = '4xx' THEN count ELSE 0 END) AS err_4xx
                 FROM http_endpoint_stats
                 WHERE bucket_ts >= ? {where_sql}
                 GROUP BY app_name, service_name, method, path
@@ -835,10 +985,23 @@ class MonitorStorage:
         summary = self.get_status_summary(hours=hours)
         top_errors = self.get_top_errors(hours=hours, limit=8)
         slowest = self.get_slowest_endpoints(hours=hours, limit=8)
+        http_err_eps = self.get_http_error_endpoints(hours=hours, limit=8)
         rules = self.list_active_rules()
 
         lines = [f"Janela analisada: últimas {hours}h"]
         lines.append(f"Logs por nível: {summary['levels']}")
+        http_sum = summary.get("http_status") or {}
+        if http_sum.get("total_requests", 0) > 0:
+            cls_txt = ", ".join(
+                f"{k}={v}" for k, v in sorted((http_sum.get("classes") or {}).items())
+            )
+            codes_txt = ", ".join(
+                f"{k}={v}" for k, v in list((http_sum.get("codes") or {}).items())[:10]
+            )
+            lines.append(
+                f"HTTP resumo (total={http_sum['total_requests']}): {cls_txt}"
+                + (f" | códigos: {codes_txt}" if codes_txt else "")
+            )
         if summary["top_apps"]:
             apps_txt = ", ".join(
                 f"{_format_app_service(a['app_name'], a.get('service_name'))}"
@@ -860,6 +1023,18 @@ class MonitorStorage:
                     f"- [{err['level']}] {label} {err['fingerprint']} "
                     f"x{err['count']} (ultimo={err['last_seen']}): {sample_line}"
                 )
+        if http_err_eps:
+            lines.append("Top endpoints com erros HTTP (4xx/5xx):")
+            for ep in http_err_eps:
+                label = _format_app_service(ep["app_name"], ep.get("service_name"))
+                codes_str = ", ".join(
+                    f"{k}:{v}" for k, v in (ep.get("codes") or {}).items()
+                )
+                lines.append(
+                    f"- {label} {ep['method']} {ep['path']}: "
+                    f"5xx={ep['err_5xx']} 4xx={ep['err_4xx']} reqs={ep['total_requests']}"
+                    + (f" ({codes_str})" if codes_str else "")
+                )
         if slowest:
             lines.append("Endpoints mais lentos:")
             for ep in slowest:
@@ -867,7 +1042,7 @@ class MonitorStorage:
                 lines.append(
                     f"- {label} {ep['method']} {ep['path']}: "
                     f"avg={ep['avg_seconds']:.3f}s max={ep['max_seconds']:.3f}s "
-                    f"reqs={ep['total_requests']} 5xx={ep['err_5xx']}"
+                    f"reqs={ep['total_requests']} 5xx={ep['err_5xx']} 4xx={ep.get('err_4xx', 0)}"
                 )
         lines.append(f"Regras ativas no monitor: {len(rules)}")
         return "\n".join(lines)

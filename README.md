@@ -10,7 +10,7 @@ Serviço em Python 3.15 baseado em `csctracker-py-core` (`Starter` + Flask + Wai
 - **Checkpoint `last_stat`:** no restart, recompõe estatísticas no SQLite desde a última captura sem disparar alertas antigos nem picos no Prometheus.
 - **Bot Telegram único:**
   - Reply em qualquer alerta para criar/remover regras (`ignore`, `snooze`, `threshold`, `remove`) via IA.
-  - Comandos diretos sem IA: `/status`, `/erros [app]`, `/lentos [app]`, `/anomalias [app]`, `/regras`, `/ajuda`.
+  - Comandos diretos sem IA: `/status`, `/erros [app]`, `/lentos [app]`, `/http [app]`, `/anomalias [app]`, `/regras`, `/ajuda`.
   - Perguntas em linguagem natural respondidas a partir do resumo do SQLite.
 - **Detecção de Anomalias Comportamentais:** spikes de volume/erros, degradação de latência/5xx/4xx (baseline por faixa horária no SQLite com warm-up de 24h), crash loops (`restart`/`die`) e silêncio súbito via opt-in (`logmonitor.watch_silence=true` ou `ANOMALY_SILENCE_SERVICES`). Opt-out por container com `logmonitor.anomaly=false`.
 
@@ -34,6 +34,7 @@ Serviço em Python 3.15 baseado em `csctracker-py-core` (`Starter` + Flask + Wai
 | `MONITOR_MAX_BACKFILL_HOURS` | `24` | Limite de backfill de estatísticas no boot. |
 | `MONITOR_RETENTION_DAYS` | `30` | Retenção de buckets/eventos no SQLite. |
 | `MONITOR_MAX_PATH_CARDINALITY` | `200` | Máximo de paths HTTP distintos por app no Prometheus. |
+| `HTTP_5XX_AS_ERROR` | `false` | Se `true`, promove logs HTTP `INFO`/`DEBUG` com `status >= 500` para `ERROR`. |
 | `TELEGRAM_MONITOR_TOKEN` / `TELEGRAM_TOKEN` | `""` | Token do bot Telegram. |
 | `TELEGRAM_MONITOR_CHAT_ID` | `""` | ID do grupo/chat de monitoramento. |
 | `TELEGRAM_ALLOWED_USER_IDS` | `""` | IDs de usuários autorizados a interagir (CSV). |

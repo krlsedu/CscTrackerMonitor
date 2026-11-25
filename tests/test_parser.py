@@ -143,6 +143,44 @@ class TestParser(unittest.TestCase):
         self.assertTrue(fp1.startswith("fp:"))
         self.assertEqual(fp1, fp2)
 
+    def test_http_aliases_plain_text_access_logs_and_5xx_promotion_flag(self):
+        # JSON aliases + explicit INFO level with status 500
+        info_500 = json.dumps(
+            {
+                "levelname": "INFO",
+                "appName": "CscTrackerBff",
+                "httpMethod": "POST",
+                "uri": "/orders/99/pay?confirm=1",
+                "statusCode": 502,
+                "response_time_ms": 420,
+            }
+        )
+        ev_default, _ = parse_log_line(info_500, "bff", "bff-1", http_5xx_as_error=False)
+        self.assertEqual(ev_default.level, "INFO")
+        self.assertIsNotNone(ev_default.http_metric)
+        self.assertEqual(ev_default.http_metric.status, 502)
+        self.assertEqual(ev_default.http_metric.path, "/orders/:id/pay")
+        self.assertAlmostEqual(ev_default.http_metric.duration_seconds, 0.42)
+
+        ev_promoted, _ = parse_log_line(info_500, "bff", "bff-1", http_5xx_as_error=True)
+        self.assertEqual(ev_promoted.level, "ERROR")
+
+        # Plain-text Nginx / Uvicorn / Werkzeug access logs
+        nginx_line = '172.18.0.1 - - [25/Nov/2026:12:00:00 +0000] "GET /api/items/42 HTTP/1.1" 404 153 "-" "curl/8.0" request_time=0.012'
+        ev_nginx, is_json_nx = parse_log_line(nginx_line, "nginx", "nginx-1", http_5xx_as_error=True)
+        self.assertFalse(is_json_nx)
+        self.assertEqual(ev_nginx.level, "INFO")
+        self.assertIsNotNone(ev_nginx.http_metric)
+        self.assertEqual(ev_nginx.http_metric.method, "GET")
+        self.assertEqual(ev_nginx.http_metric.path, "/api/items/:id")
+        self.assertEqual(ev_nginx.http_metric.status, 404)
+        self.assertAlmostEqual(ev_nginx.http_metric.duration_seconds, 0.012)
+
+        uvicorn_500 = 'INFO:     127.0.0.1:54321 - "POST /analyze HTTP/1.1" 500 Internal Server Error'
+        ev_uv, _ = parse_log_line(uvicorn_500, "ai-processor", "ai-1", http_5xx_as_error=True)
+        self.assertEqual(ev_uv.level, "ERROR")
+        self.assertEqual(ev_uv.http_metric.status, 500)
+
 
 if __name__ == "__main__":
     unittest.main()

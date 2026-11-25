@@ -398,6 +398,70 @@ class TestStorageMetricsAndAlerts(unittest.TestCase):
                 mock_post.call_args.kwargs["json"]["text"],
             )
 
+    def test_http_status_code_migration_4xx_5xx_summary_and_fast_error_endpoints(self):
+        # Verify migration on DB missing status_code preserves legacy rows as status_code=0
+        with tempfile.TemporaryDirectory() as mig_dir:
+            legacy_db = os.path.join(mig_dir, "legacy_status.db")
+            conn = sqlite3.connect(legacy_db)
+            conn.executescript(
+                """
+                CREATE TABLE http_endpoint_stats (
+                    bucket_ts TEXT NOT NULL,
+                    app_name TEXT NOT NULL,
+                    service_name TEXT NOT NULL DEFAULT '',
+                    method TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    status_class TEXT NOT NULL,
+                    count INTEGER NOT NULL,
+                    duration_sum REAL NOT NULL,
+                    duration_max REAL NOT NULL,
+                    PRIMARY KEY(bucket_ts, app_name, service_name, method, path, status_class)
+                );
+                """
+            )
+            now = datetime.now(timezone.utc)
+            bucket_iso = now.replace(second=0, microsecond=0).strftime("%Y-%m-%dT%H:%M:00Z")
+            conn.execute(
+                "INSERT INTO http_endpoint_stats VALUES (?, 'Bff', 'bff', 'GET', '/legacy', '4xx', 3, 0.3, 0.1)",
+                (bucket_iso,),
+            )
+            conn.commit()
+            conn.close()
+
+            migrated = MonitorStorage(legacy_db)
+            try:
+                migrated.record_http(now, "Bff", HttpMetric("GET", "/auth", 401, 0.01), service_name="bff")
+                migrated.record_http(now, "Bff", HttpMetric("GET", "/auth", 404, 0.02), service_name="bff")
+                migrated.record_http(now, "Bff", HttpMetric("POST", "/slow-ok", 200, 3.5), service_name="bff")
+                migrated.record_http(now, "Bff", HttpMetric("POST", "/boom", 502, 0.01), service_name="bff")
+
+                http_sum = migrated.get_http_status_summary(hours=24)
+                self.assertEqual(http_sum["total_requests"], 7)
+                self.assertEqual(http_sum["err_4xx"], 5)
+                self.assertEqual(http_sum["err_5xx"], 1)
+                self.assertEqual(http_sum["codes"].get("401"), 1)
+                self.assertEqual(http_sum["codes"].get("502"), 1)
+
+                slowest = migrated.get_slowest_endpoints(hours=24)
+                self.assertEqual(slowest[0]["path"], "/slow-ok")
+                by_path = {r["path"]: r for r in slowest}
+                self.assertEqual(by_path["/auth"]["err_4xx"], 2)
+
+                # Fast 10ms endpoints with 502/401 appear at the top of get_http_error_endpoints
+                err_eps = migrated.get_http_error_endpoints(hours=24)
+                self.assertEqual(err_eps[0]["path"], "/boom")
+                self.assertEqual(err_eps[0]["codes"], {"502": 1})
+                self.assertEqual(err_eps[1]["path"], "/legacy")
+                self.assertEqual(err_eps[2]["path"], "/auth")
+                self.assertEqual(err_eps[2]["codes"], {"401": 1, "404": 1})
+
+                snap = migrated.build_nl_context_snapshot(hours=24)
+                self.assertIn("4xx=5", snap)
+                self.assertIn("401=1", snap)
+                self.assertIn("Top endpoints com erros HTTP (4xx/5xx):", snap)
+            finally:
+                migrated.close()
+
 
 if __name__ == "__main__":
     unittest.main()

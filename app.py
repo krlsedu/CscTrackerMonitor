@@ -86,9 +86,24 @@ def get_stats():
                         "levels": {},
                         "top_apps": [],
                         "docker_events": [],
+                        "http_status": {
+                            "total_requests": 0,
+                            "classes": {},
+                            "codes": {},
+                            "err_4xx": 0,
+                            "err_5xx": 0,
+                        },
                     },
                     "top_errors": [],
                     "slowest_endpoints": [],
+                    "http_status_summary": {
+                        "total_requests": 0,
+                        "classes": {},
+                        "codes": {},
+                        "err_4xx": 0,
+                        "err_5xx": 0,
+                    },
+                    "http_error_endpoints": [],
                     "active_rules": [],
                     "recent_anomalies": [],
                 }
@@ -113,6 +128,17 @@ def get_stats():
                     limit=limit,
                 ),
                 "slowest_endpoints": storage.get_slowest_endpoints(
+                    hours=hours,
+                    app_name=app_filter,
+                    service_name=service_filter,
+                    limit=limit,
+                ),
+                "http_status_summary": storage.get_http_status_summary(
+                    hours=hours,
+                    app_name=app_filter,
+                    service_name=service_filter,
+                ),
+                "http_error_endpoints": storage.get_http_error_endpoints(
                     hours=hours,
                     app_name=app_filter,
                     service_name=service_filter,

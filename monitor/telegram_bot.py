@@ -213,6 +213,7 @@ class TelegramBot:
                 "• <code>/status</code> — resumo das últimas 24h\n"
                 "• <code>/erros [app]</code> — top erros agrupados por fingerprint\n"
                 "• <code>/lentos [app]</code> — endpoints HTTP com maior latência\n"
+                "• <code>/http [app]</code> — status HTTP (2xx/4xx/5xx) e endpoints com erro\n"
                 "• <code>/anomalias [app]</code> — anomalias comportamentais recentes\n"
                 "• <code>/regras</code> — regras ativas de supressão/threshold\n"
                 "• <b>Reply</b> em um alerta — cria ou remove regra via linguagem natural\n"
@@ -228,6 +229,14 @@ class TelegramBot:
                 f"🐳 Containers monitorados: <b>{self.get_monitored_count()}</b> | Regras ativas: <b>{len(rules)}</b>",
                 f"📝 Logs: ERROR={levels.get('ERROR', 0)} | CRITICAL={levels.get('CRITICAL', 0)} | WARN={levels.get('WARNING', 0)} | INFO={levels.get('INFO', 0)}",
             ]
+            http_sum = summary.get("http_status") or {}
+            if http_sum.get("total_requests", 0) > 0:
+                cls = http_sum.get("classes") or {}
+                lines.append(
+                    f"🌐 HTTP ({http_sum['total_requests']} reqs): "
+                    f"2xx={cls.get('2xx', 0)} | 3xx={cls.get('3xx', 0)} | "
+                    f"4xx={cls.get('4xx', 0)} | 5xx={cls.get('5xx', 0)}"
+                )
             if summary["top_apps"]:
                 lines.append("\n<b>Top Apps / Serviços:</b>")
                 for app_row in summary["top_apps"][:5]:
@@ -288,7 +297,7 @@ class TelegramBot:
                     f"<b>{html.escape(row['method'])} {html.escape(row['path'])}</b>\n"
                     f"  avg=<code>{row['avg_seconds']:.3f}s</code> | "
                     f"max=<code>{row['max_seconds']:.3f}s</code> | "
-                    f"reqs={row['total_requests']} | 5xx={row['err_5xx']}"
+                    f"reqs={row['total_requests']} | 5xx={row['err_5xx']} | 4xx={row.get('err_4xx', 0)}"
                 )
             return "\n".join(lines)
 
@@ -334,6 +343,51 @@ class TelegramBot:
                     f"<code>{html.escape(str(a.get('fingerprint', '')))}</code>\n"
                     f"  <i>{html.escape(str(a.get('summary', ''))[:140])}</i>"
                 )
+            return "\n".join(lines)
+
+        if cmd == "/http":
+            http_sum = self.storage.get_http_status_summary(hours=24, match_any=arg)
+            total_reqs = http_sum.get("total_requests", 0)
+            if total_reqs == 0:
+                suffix = f" para <code>{html.escape(arg)}</code>" if arg else ""
+                return f"ℹ️ Sem métricas HTTP nas últimas 24h{suffix}."
+            cls = http_sum.get("classes") or {}
+            codes = http_sum.get("codes") or {}
+            header_suffix = f" ({html.escape(arg)})" if arg else ""
+            lines = [
+                f"🌐 <b>Status HTTP (últimas 24h){header_suffix}</b>",
+                f"Total: <b>{total_reqs}</b> | 2xx={cls.get('2xx', 0)} | "
+                f"3xx={cls.get('3xx', 0)} | 4xx={cls.get('4xx', 0)} | 5xx={cls.get('5xx', 0)}",
+            ]
+            if codes:
+                top_codes = ", ".join(
+                    f"{k}: {v}" for k, v in list(codes.items())[:8]
+                )
+                lines.append(f"Códigos: <code>{html.escape(top_codes)}</code>")
+            err_eps = self.storage.get_http_error_endpoints(
+                hours=24, match_any=arg, limit=8
+            )
+            if err_eps:
+                lines.append("\n<b>Top Endpoints com Erros (4xx/5xx):</b>")
+                for ep in err_eps:
+                    svc = ep.get("service_name") or ""
+                    label = (
+                        f"{ep['app_name']} ({svc})"
+                        if svc and svc != ep["app_name"]
+                        else ep["app_name"]
+                    )
+                    ep_codes = ", ".join(
+                        f"{k}:{v}" for k, v in list((ep.get("codes") or {}).items())[:4]
+                    )
+                    codes_note = f" [{html.escape(ep_codes)}]" if ep_codes else ""
+                    lines.append(
+                        f"• <code>{html.escape(label)}</code> "
+                        f"<b>{html.escape(ep['method'])} {html.escape(ep['path'])}</b>\n"
+                        f"  5xx={ep['err_5xx']} | 4xx={ep['err_4xx']} | "
+                        f"reqs={ep['total_requests']} | avg=<code>{ep['avg_seconds']:.3f}s</code>{codes_note}"
+                    )
+            else:
+                lines.append("\n✅ Nenhum endpoint com erro 4xx/5xx nas últimas 24h.")
             return "\n".join(lines)
 
         return "Comando não reconhecido. Use /ajuda para ver os comandos disponíveis."
