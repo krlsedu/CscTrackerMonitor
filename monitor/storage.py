@@ -920,6 +920,54 @@ class MonitorStorage:
                 results.append(item)
             return results
 
+    def get_http_errors_by_service(
+        self,
+        hours: int = 24,
+        limit: int = 12,
+    ) -> List[dict]:
+        self.flush()
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        with self._db_lock:
+            rows = self._conn.execute(
+                """
+                SELECT app_name, service_name, status_class, status_code,
+                       SUM(count) AS total
+                FROM http_endpoint_stats
+                WHERE bucket_ts >= ? AND status_class IN ('4xx', '5xx')
+                GROUP BY app_name, service_name, status_class, status_code
+                ORDER BY total DESC
+                """,
+                (cutoff,),
+            ).fetchall()
+
+        grouped: Dict[Tuple[str, str], dict] = {}
+        for r in rows:
+            app = r["app_name"]
+            svc = r["service_name"]
+            cnt = int(r["total"] or 0)
+            if cnt <= 0:
+                continue
+            code_val = int(r["status_code"] or 0)
+            code_key = str(code_val) if code_val > 0 else r["status_class"]
+            entry = grouped.setdefault(
+                (app, svc),
+                {
+                    "app_name": app,
+                    "service_name": svc,
+                    "total_errors": 0,
+                    "codes": {},
+                },
+            )
+            entry["total_errors"] += cnt
+            entry["codes"][code_key] = entry["codes"].get(code_key, 0) + cnt
+
+        items = sorted(
+            grouped.values(), key=lambda x: x["total_errors"], reverse=True
+        )
+        return items[:limit]
+
     def get_top_errors(
         self,
         hours: int = 24,
@@ -983,7 +1031,8 @@ class MonitorStorage:
 
     def build_nl_context_snapshot(self, hours: int = 24) -> str:
         summary = self.get_status_summary(hours=hours)
-        top_errors = self.get_top_errors(hours=hours, limit=8)
+        http_by_svc = self.get_http_errors_by_service(hours=hours, limit=12)
+        top_errors = self.get_top_errors(hours=hours, limit=6)
         slowest = self.get_slowest_endpoints(hours=hours, limit=8)
         http_err_eps = self.get_http_error_endpoints(hours=hours, limit=8)
         rules = self.list_active_rules()
@@ -1002,6 +1051,20 @@ class MonitorStorage:
                 f"HTTP resumo (total={http_sum['total_requests']}): {cls_txt}"
                 + (f" | códigos: {codes_txt}" if codes_txt else "")
             )
+        if http_by_svc:
+            svc_parts = []
+            for item in http_by_svc:
+                label = _format_app_service(item["app_name"], item.get("service_name"))
+                c_txt = ", ".join(
+                    f"{k}:{v}"
+                    for k, v in sorted(
+                        (item.get("codes") or {}).items(),
+                        key=lambda kv: kv[1],
+                        reverse=True,
+                    )
+                )
+                svc_parts.append(f"{label}({c_txt})")
+            lines.append(f"Erros HTTP por serviço/código: {', '.join(svc_parts)}")
         if summary["top_apps"]:
             apps_txt = ", ".join(
                 f"{_format_app_service(a['app_name'], a.get('service_name'))}"
@@ -1017,7 +1080,7 @@ class MonitorStorage:
         if top_errors:
             lines.append("Top erros:")
             for err in top_errors:
-                sample_line = (err["last_sample"] or "").splitlines()[0][:160]
+                sample_line = (err["last_sample"] or "").splitlines()[0][:90]
                 label = _format_app_service(err["app_name"], err.get("service_name"))
                 lines.append(
                     f"- [{err['level']}] {label} {err['fingerprint']} "

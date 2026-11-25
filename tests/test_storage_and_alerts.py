@@ -458,7 +458,14 @@ class TestStorageMetricsAndAlerts(unittest.TestCase):
                 snap = migrated.build_nl_context_snapshot(hours=24)
                 self.assertIn("4xx=5", snap)
                 self.assertIn("401=1", snap)
+                self.assertIn("Erros HTTP por serviço/código:", snap)
+                self.assertIn("502:1", snap)
                 self.assertIn("Top endpoints com erros HTTP (4xx/5xx):", snap)
+                if "Top erros:" in snap:
+                    self.assertLess(
+                        snap.index("Erros HTTP por serviço/código:"),
+                        snap.index("Top erros:"),
+                    )
             finally:
                 migrated.close()
 

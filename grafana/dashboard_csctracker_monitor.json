@@ -1233,19 +1233,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "5xx"
-            },
-            "properties": [
-              {
-                "id": "decimals",
-                "value": 0
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "4xx"
+              "options": "Erros"
             },
             "properties": [
               {
@@ -1268,7 +1256,7 @@
         "sortBy": [
           {
             "desc": true,
-            "displayName": "5xx"
+            "displayName": "Erros"
           }
         ]
       },

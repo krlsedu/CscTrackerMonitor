@@ -35,7 +35,8 @@ _NL_QUERY_PROMPT = (
     "Você é o assistente de observabilidade do CscTrackerMonitor. "
     "Responda à pergunta do operador em português (PT-BR), de forma objetiva e curta, "
     "baseando-se exclusivamente nos dados reais do resumo abaixo. "
-    "Se não houver dados suficientes no resumo, informe claramente."
+    "Se não houver dados suficientes no resumo, informe claramente. "
+    "Use texto simples sem sintaxe Markdown (não use **, * ou #); para listas use hífen (-)."
 )
 
 _ANOMALY_PROMPT = (
@@ -193,7 +194,7 @@ class CscTrackerAIProvider(AIProvider):
             headers["Authorization"] = f"Bearer {self.auth_token}"
         payload = {
             "prompt": prompt,
-            "input_text": input_text[:3500],
+            "input_text": input_text[:4800],
             "model": "lite",
             "thinking_level": "minimal",
             "return_json": return_json,
@@ -242,7 +243,7 @@ class CscTrackerAIProvider(AIProvider):
         return validate_rule_payload(raw)
 
     def answer_stats_question(self, question: str, stats_snapshot: str) -> Optional[str]:
-        input_text = f"RESUMO SQLITE:\n{stats_snapshot[:2500]}\n\nPERGUNTA:\n{question[:500]}"
+        input_text = f"RESUMO SQLITE:\n{stats_snapshot[:4000]}\n\nPERGUNTA:\n{question[:500]}"
         raw = self._call_analyze(
             prompt=_NL_QUERY_PROMPT,
             input_text=input_text,
