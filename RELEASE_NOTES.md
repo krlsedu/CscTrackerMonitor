@@ -1,10 +1,10 @@
-Release Notes - v26.48.004
+Release Notes - v26.48.005
 
-Abaixo estão as notas de atualização para a versão v26.48.004. Esta versão foca na melhoria da observabilidade e no monitoramento da aplicação com a introdução de uma nova rota dedicada à coleta de métricas e status operacional. A entrega inclui a implementação completa da infraestrutura de testes automatizados para validar a integridade dos dados expostos, garantindo maior confiabilidade e visibilidade para a sustentação do serviço.
+Abaixo estão as notas de atualização para a versão v26.48.005. Esta versão introduz a rastreabilidade e agregação de métricas por serviço com a inclusão do metadado `service_name` em todo o ciclo de coleta e persistência de estatísticas. A mudança reformula a estrutura de armazenamento, motores de alerta e visualizações de bots, assegurando maior granularidade e precisão no monitoramento dos contêineres e aplicações.
 
 ## 🚀 Features
-* **Monitoramento / Métricas:** Implementação do novo endpoint `GET /stats`, responsável por expor dados estatísticos e métricas operacionais consolidadas da aplicação, permitindo que ferramentas externas de monitoramento e equipes de operação acompanhem a saúde e o desempenho do serviço em tempo real. A alteração inclui a definição dos esquemas de dados da rota e a cobertura completa de testes unitários/integrados para assegurar o payload de resposta correto (`app.py`).
-  * *Commit: `95bfb1a` | Autor: @krlsedu*
+* **Monitoramento / Métricas:** Implementação do atributo `service_name` em todo o pipeline de coleta de estatísticas e métricas, abrangendo a captura via Docker watcher, parsing, persistência em banco de dados, motor de alertas e notificações via Telegram. A motivação técnica foi desvincular métricas puramente do ID/nome efêmero do contêiner e associá-las de forma consistente à entidade de serviço, permitindo agregações históricas mais confiáveis e enriquecimento visual nas consultas e alertas disparados. Essa mudança reflete em uma reformulação profunda da camada de persistência (`storage.py`) e expansão da suíte de testes automatizados para garantir integridade estrutural e de consultas (`monitor/storage.py`).
+  * *Commit: `ce8751e` | Autor: @krlsedu*
 
 ## 🐛 Fixes
 *(Nenhuma alteração desta categoria nesta versão)*
