@@ -89,6 +89,7 @@ class AlertEngine:
         self._seen_fingerprints: OrderedDict[Tuple[str, str, str], float] = OrderedDict()
         self._occurrences: Dict[Tuple[str, str, str], deque] = {}
         self._cooldown_until: Dict[Tuple[str, str, str], float] = {}
+        self._ai_summaries: Dict[Tuple[str, str, str], str] = {}
         self._dispatch_semaphore = threading.Semaphore(4)
 
     @property
@@ -109,6 +110,7 @@ class AlertEngine:
             evicted, _ = self._seen_fingerprints.popitem(last=False)
             self._occurrences.pop(evicted, None)
             self._cooldown_until.pop(evicted, None)
+            self._ai_summaries.pop(evicted, None)
 
     def should_alert(
         self,
@@ -283,11 +285,22 @@ class AlertEngine:
         reason: str,
         count: int,
     ) -> None:
-        ai_summary = None
-        if self.is_ai_allowed_for_app(app_name, service_name):
+        key = (app_name, service_name, fingerprint)
+        with self._lock:
+            ai_summary = self._ai_summaries.get(key)
+        if ai_summary is None:
+            ai_summary = self.storage.get_error_ai_summary(
+                fingerprint, app_name, service_name=service_name
+            )
+            if ai_summary:
+                with self._lock:
+                    self._ai_summaries[key] = ai_summary
+        if ai_summary is None and self.is_ai_allowed_for_app(app_name, service_name):
             ai_summary = self.ai_provider.triage_error(app_name, level, sanitized_body)
             if ai_summary:
                 ai_summary = sanitize_sensitive_data(ai_summary)
+                with self._lock:
+                    self._ai_summaries[key] = ai_summary
                 self.storage.update_error_ai_summary(
                     fingerprint, app_name, ai_summary, service_name=service_name
                 )

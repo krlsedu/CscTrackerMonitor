@@ -380,6 +380,30 @@ class MonitorStorage:
             )
             self._conn.commit()
 
+    def get_error_ai_summary(
+        self,
+        fingerprint: str,
+        app_name: str,
+        service_name: str = "",
+    ) -> Optional[str]:
+        fp = _normalize_fp(fingerprint)
+        svc = _resolve_svc(app_name, service_name)
+        with self._buf_lock:
+            existing = self._error_updates.get((fp, app_name, svc))
+            if existing is not None and existing.get("ai_summary"):
+                return existing["ai_summary"]
+        with self._db_lock:
+            row = self._conn.execute(
+                """
+                SELECT ai_summary FROM error_fingerprints
+                WHERE fingerprint = ? AND app_name = ? AND service_name = ?
+                """,
+                (fp, app_name, svc),
+            ).fetchone()
+            if row is not None and row["ai_summary"]:
+                return row["ai_summary"]
+            return None
+
     def record_docker_event(
         self,
         ts: datetime,

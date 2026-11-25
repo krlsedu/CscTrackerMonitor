@@ -319,6 +319,85 @@ class TestStorageMetricsAndAlerts(unittest.TestCase):
             finally:
                 migrated.close()
 
+    def test_alert_engine_reuses_cached_ai_summary_across_recurrences_and_restarts(self):
+        ai_mock = MagicMock()
+        ai_mock.triage_error.return_value = "Timeout ao conectar no Postgres"
+        engine = AlertEngine(
+            config=self.config,
+            storage=self.storage,
+            ai_provider=ai_mock,
+            async_dispatch=False,
+        )
+
+        fp = "fp:cache123456"
+        app = "OrderApp"
+        svc = "order-api"
+        now = datetime.now(timezone.utc)
+        self.storage.record_error(fp, app, "ERROR", now, "Connection timed out", service_name=svc)
+
+        with patch("monitor.alert_engine.requests.post") as mock_post:
+            mock_post.return_value = MagicMock(status_code=200)
+
+            # 1st alert -> calls AI once and saves ai_summary
+            sent1 = engine.handle_alert(
+                app_name=app,
+                container_name="order-1",
+                fingerprint=fp,
+                level="ERROR",
+                raw_message="Connection timed out",
+                now_mono=10.0,
+                service_name=svc,
+            )
+            self.assertTrue(sent1)
+            self.assertEqual(ai_mock.triage_error.call_count, 1)
+            self.assertIn(
+                "Timeout ao conectar no Postgres",
+                mock_post.call_args.kwargs["json"]["text"],
+            )
+
+            # Recurrence after 15m cooldown + threshold (3x in 5m) -> reuses cached summary
+            engine.handle_alert(app, "order-1", fp, "ERROR", "Connection timed out", now_mono=1000.0, service_name=svc)
+            engine.handle_alert(app, "order-1", fp, "ERROR", "Connection timed out", now_mono=1020.0, service_name=svc)
+            sent2 = engine.handle_alert(
+                app_name=app,
+                container_name="order-1",
+                fingerprint=fp,
+                level="ERROR",
+                raw_message="Connection timed out",
+                now_mono=1040.0,
+                service_name=svc,
+            )
+            self.assertTrue(sent2)
+            self.assertEqual(ai_mock.triage_error.call_count, 1)
+            self.assertIn(
+                "Timeout ao conectar no Postgres",
+                mock_post.call_args.kwargs["json"]["text"],
+            )
+
+            # Simulate container restart: flush to SQLite and create a fresh AlertEngine
+            self.storage.flush()
+            restarted_engine = AlertEngine(
+                config=self.config,
+                storage=self.storage,
+                ai_provider=ai_mock,
+                async_dispatch=False,
+            )
+            sent3 = restarted_engine.handle_alert(
+                app_name=app,
+                container_name="order-1",
+                fingerprint=fp,
+                level="ERROR",
+                raw_message="Connection timed out",
+                now_mono=10.0,
+                service_name=svc,
+            )
+            self.assertTrue(sent3)
+            self.assertEqual(ai_mock.triage_error.call_count, 1)
+            self.assertIn(
+                "Timeout ao conectar no Postgres",
+                mock_post.call_args.kwargs["json"]["text"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
