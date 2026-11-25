@@ -1,0 +1,530 @@
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import re
+import time
+from typing import Dict, List, Optional, Tuple
+
+_DOCKER_TS_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})\s+(.*)$"
+)
+
+_DURATION_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(ns|us|µs|ms|s|m|h)?\s*$", re.IGNORECASE)
+_UUID_SEG_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_HEX_SEG_RE = re.compile(r"^(?:0x[0-9a-fA-F]+|(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{16,})$")
+_INT_SEG_RE = re.compile(r"^\d+$")
+
+_LEVEL_MAP = {
+    "CRITICAL": "CRITICAL",
+    "CRIT": "CRITICAL",
+    "FATAL": "CRITICAL",
+    "PANIC": "CRITICAL",
+    "EMERG": "CRITICAL",
+    "EMERGENCY": "CRITICAL",
+    "ALERT": "CRITICAL",
+    "ERROR": "ERROR",
+    "ERR": "ERROR",
+    "SEVERE": "ERROR",
+    "WARN": "WARNING",
+    "WARNING": "WARNING",
+    "INFO": "INFO",
+    "INFORMATION": "INFO",
+    "NOTICE": "INFO",
+    "DEBUG": "DEBUG",
+    "TRACE": "TRACE",
+}
+
+_GUESS_CRITICAL_RE = re.compile(
+    r"(?:\[(?:fatal|crit|critical|panic|emerg)\]|"
+    r"<(?:Fatal|Critical)>|"
+    r"\blevel\s*=\s*(?:fatal|crit|critical|panic)\b|"
+    r"(?:^|\s)(?:FATAL|CRITICAL|PANIC)(?:\s*:|\s+-\s+|\s+\[))",
+    re.IGNORECASE,
+)
+
+_GUESS_ERROR_RE = re.compile(
+    r"(?:\[(?:err|error)\]|"
+    r"<Error>|"
+    r"\blevel\s*=\s*(?:err|error)\b|"
+    r"Traceback \(most recent call last\):|"
+    r"(?:^|\s)(?:ERROR|SEVERE)(?:\s*:|\s+-\s+|\s+\[|\s+\S)|"
+    r"^\s*[A-Za-z_][A-Za-z0-9_.]*(?:Exception|Error)\s*:)",
+    re.IGNORECASE,
+)
+
+_GUESS_WARN_RE = re.compile(
+    r"(?:\[(?:warn|warning)\]|"
+    r"<Warning>|"
+    r"\blevel\s*=\s*warn(?:ing)?\b|"
+    r"(?:^|\s)WARN(?:ING)?(?:\s*:|\s+-\s+|\s+\[|\s+\S))",
+    re.IGNORECASE,
+)
+
+_GUESS_DEBUG_RE = re.compile(
+    r"(?:\[(?:debug|trace)\]|"
+    r"\blevel\s*=\s*(?:debug|trace)\b|"
+    r"(?:^|\s)(?:DEBUG|TRACE)(?:\s*:|\s+-\s+|\s+\[))",
+    re.IGNORECASE,
+)
+
+_OWN_LOG_PREFIX_RE = re.compile(
+    r"^(?:\d{4}[-/]\d{2}[-/]\d{2}[T\s]\d{2}:\d{2}:\d{2}|"
+    r"\[\d{4}[-/]\d{2}[-/]\d{2}|"
+    r"\{\s*\")"
+)
+
+_CONTINUATION_RE = re.compile(
+    r"^(?:\s+\S|"
+    r"\s*at\s+[\w.$<>]+\(|"
+    r"\s*Caused by:|"
+    r"\s*Suppressed:|"
+    r"\s*\.\.\.\s*\d+\s+more\b|"
+    r'\s*File\s+"[^"]+",\s+line\s+\d+|'
+    r"During handling of the above exception|"
+    r"The above exception was the direct cause|"
+    r"[A-Za-z_][A-Za-z0-9_.]*(?:Exception|Error)\s*:)"
+)
+
+_SENSITIVE_KEYS = (
+    "password|passwd|pwd|secret|token|api_key|apikey|"
+    "access_token|refresh_token|client_secret|private_key"
+)
+
+_DLP_PATTERNS = (
+    (
+        re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@"),
+        r"\1[REDACTED]:[REDACTED]@",
+    ),
+    (
+        re.compile(r"(https?://api\.telegram\.org/bot)([^/\s]+)", re.IGNORECASE),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"(Authorization\s*[:=]\s*(?:Bearer|Basic|Token)\s+)([^\s,;\"']+)",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(r"(Authorization\s*[:=]\s*)([^\s,;\"']+)", re.IGNORECASE),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(r"\b(Bearer\s+)([A-Za-z0-9._~+/=-]{6,})", re.IGNORECASE),
+        r"\1[REDACTED]",
+    ),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"), "[REDACTED]"),
+    (re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{12,}\b"), "[REDACTED]"),
+    (
+        re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,})\b"),
+        "[REDACTED]",
+    ),
+    (re.compile(r"\btskey-[A-Za-z0-9-]{12,}\b"), "[REDACTED]"),
+    (re.compile(r"\bpypi-[A-Za-z0-9_-]{16,}\b"), "[REDACTED]"),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"), "[REDACTED]"),
+    (
+        re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\b"),
+        "[REDACTED]",
+    ),
+    (
+        re.compile(
+            rf'(["\'](?:{_SENSITIVE_KEYS})["\']\s*:\s*["\'])([^"\']*)(["\'])',
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]\3",
+    ),
+    (
+        re.compile(
+            rf'(\b(?:{_SENSITIVE_KEYS})\b\s*[:=]\s*)([^\s,;}}\]]+)',
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]",
+    ),
+)
+
+_NORM_PATTERNS = (
+    (
+        re.compile(
+            r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}"
+            r"(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"
+        ),
+        "<TS>",
+    ),
+    (re.compile(r"\b\d{4}[-/]\d{2}[-/]\d{2}\b"), "<DATE>"),
+    (re.compile(r"\b\d{2}[-/]\d{2}[-/]\d{4}\b"), "<DATE>"),
+    (re.compile(r"\b\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\b"), "<TIME>"),
+    (
+        re.compile(
+            r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+            r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+        ),
+        "<UUID>",
+    ),
+    (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b"), "<IP>"),
+    (re.compile(r"\b0x[0-9a-fA-F]+\b"), "<HEX>"),
+    (re.compile(r"\b(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{16,}\b"), "<HEX>"),
+    (re.compile(r"\b\d+(?:\.\d+)?\b"), "<NUM>"),
+)
+
+
+@dataclass
+class HttpMetric:
+    method: str
+    path: str
+    status: int
+    duration_seconds: Optional[float] = None
+
+
+@dataclass
+class ParsedLogEvent:
+    ts: datetime
+    ts_ns: int
+    level: str
+    app_name: str
+    container_name: str
+    message: str
+    http_metric: Optional[HttpMetric] = None
+    raw_json: Optional[dict] = None
+
+
+def parse_docker_timestamp(raw_line: str) -> Tuple[datetime, int, str]:
+    match = _DOCKER_TS_RE.match(raw_line)
+    if not match:
+        now = datetime.now(timezone.utc)
+        return now, int(now.timestamp() * 1_000_000_000), raw_line
+
+    date_part, time_part, frac_part, tz_part, rest = match.groups()
+    frac = frac_part or ""
+    micro = frac[:6].ljust(6, "0") if frac else "000000"
+    nano_tail = int(frac[6:9].ljust(3, "0")) if len(frac) > 6 else 0
+    tz_iso = "+00:00" if tz_part == "Z" else tz_part
+    dt = datetime.fromisoformat(f"{date_part}T{time_part}.{micro}{tz_iso}").astimezone(
+        timezone.utc
+    )
+    epoch_delta = dt - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    ts_ns = (
+        (epoch_delta.days * 86400 + epoch_delta.seconds) * 1_000_000_000
+        + epoch_delta.microseconds * 1_000
+        + nano_tail
+    )
+    return dt, ts_ns, rest
+
+
+def parse_duration_seconds(value) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if value >= 0 else None
+    if not isinstance(value, str):
+        return None
+    match = _DURATION_RE.match(value)
+    if not match:
+        return None
+    num = float(match.group(1))
+    unit = (match.group(2) or "s").lower()
+    factors = {
+        "ns": 1e-9,
+        "us": 1e-6,
+        "µs": 1e-6,
+        "ms": 1e-3,
+        "s": 1.0,
+        "m": 60.0,
+        "h": 3600.0,
+    }
+    return num * factors.get(unit, 1.0)
+
+
+def normalize_http_path(path: str) -> str:
+    if not path:
+        return "/"
+    clean = str(path).split("?", 1)[0].split("#", 1)[0].strip()
+    if not clean:
+        return "/"
+    parts = [seg for seg in clean.split("/") if seg]
+    if not parts:
+        return "/"
+    normalized = []
+    for seg in parts:
+        if _UUID_SEG_RE.match(seg):
+            normalized.append(":uuid")
+        elif _HEX_SEG_RE.match(seg):
+            normalized.append(":hex")
+        elif _INT_SEG_RE.match(seg):
+            normalized.append(":id")
+        else:
+            normalized.append(seg)
+    return "/" + "/".join(normalized)
+
+
+def normalize_level(raw: Optional[str]) -> Optional[str]:
+    if not raw or not isinstance(raw, str):
+        return None
+    return _LEVEL_MAP.get(raw.strip().upper())
+
+
+def guess_log_level(line: str) -> str:
+    if not line:
+        return "INFO"
+    if _GUESS_CRITICAL_RE.search(line):
+        return "CRITICAL"
+    if _GUESS_ERROR_RE.search(line):
+        return "ERROR"
+    if _GUESS_WARN_RE.search(line):
+        return "WARNING"
+    if _GUESS_DEBUG_RE.search(line):
+        return "DEBUG"
+    return "INFO"
+
+
+def _extract_json_level(data: dict) -> str:
+    for key in ("levelname", "type", "level", "severity", "lvl"):
+        val = data.get(key)
+        norm = normalize_level(val) if isinstance(val, str) else None
+        if norm:
+            return norm
+
+    log_obj = data.get("log")
+    if isinstance(log_obj, dict):
+        norm = normalize_level(log_obj.get("level"))
+        if norm:
+            return norm
+
+    # Structured JSON without explicit level: treat status >= 500 or non-empty exception as ERROR
+    try:
+        status_val = data.get("status")
+        if status_val is not None and int(status_val) >= 500:
+            return "ERROR"
+    except (TypeError, ValueError):
+        pass
+
+    if data.get("exception") or data.get("stacktrace") or data.get("traceback"):
+        return "ERROR"
+    return "INFO"
+
+
+def _extract_http_metric(data: dict) -> Optional[HttpMetric]:
+    method = data.get("method")
+    path = data.get("path")
+    status_raw = data.get("status")
+    if not method or not path or status_raw is None:
+        return None
+    try:
+        status = int(status_raw)
+    except (TypeError, ValueError):
+        return None
+
+    duration_raw = (
+        data.get("duration")
+        if data.get("duration") is not None
+        else data.get("duration_ms")
+    )
+    if duration_raw is None:
+        duration_raw = data.get("latency")
+    duration_seconds = parse_duration_seconds(duration_raw)
+    if duration_seconds is None and data.get("duration_ms") is not None:
+        try:
+            duration_seconds = float(data["duration_ms"]) / 1000.0
+        except (TypeError, ValueError):
+            duration_seconds = None
+
+    return HttpMetric(
+        method=str(method).strip().upper(),
+        path=normalize_http_path(str(path)),
+        status=status,
+        duration_seconds=duration_seconds,
+    )
+
+
+def _format_json_message(data: dict, fallback: str) -> str:
+    msg = data.get("message") or data.get("msg") or ""
+    exc = data.get("exc_info") or data.get("exception") or data.get("traceback") or ""
+    method = data.get("method")
+    path = data.get("path")
+    status = data.get("status")
+    duration = data.get("duration")
+
+    parts = []
+    if method and path and status is not None:
+        http_summary = f"{method} {path} -> {status}"
+        if duration is not None:
+            http_summary += f" ({duration})"
+        parts.append(http_summary)
+    if msg:
+        parts.append(str(msg))
+    if exc:
+        parts.append(str(exc))
+    if parts:
+        return "\n".join(parts)
+    return fallback
+
+
+def parse_log_line(
+    raw_line: str, default_app_name: str, container_name: str
+) -> Tuple[ParsedLogEvent, bool]:
+    ts, ts_ns, clean_line = parse_docker_timestamp(raw_line)
+    stripped = clean_line.strip()
+
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            data = json.loads(stripped)
+        except Exception:
+            data = None
+        if isinstance(data, dict):
+            raw_app = data.get("appName") or data.get("app_name")
+            app_name = (
+                str(raw_app).strip()
+                if isinstance(raw_app, str) and raw_app.strip()
+                else default_app_name
+            )
+            level = _extract_json_level(data)
+            http_metric = _extract_http_metric(data)
+            message = _format_json_message(data, stripped)
+            return (
+                ParsedLogEvent(
+                    ts=ts,
+                    ts_ns=ts_ns,
+                    level=level,
+                    app_name=app_name,
+                    container_name=container_name,
+                    message=message,
+                    http_metric=http_metric,
+                    raw_json=data,
+                ),
+                True,
+            )
+
+    level = guess_log_level(clean_line)
+    return (
+        ParsedLogEvent(
+            ts=ts,
+            ts_ns=ts_ns,
+            level=level,
+            app_name=default_app_name,
+            container_name=container_name,
+            message=clean_line,
+            http_metric=None,
+            raw_json=None,
+        ),
+        False,
+    )
+
+
+def sanitize_sensitive_data(text: str) -> str:
+    if not text:
+        return ""
+    result = str(text)
+    for pattern, replacement in _DLP_PATTERNS:
+        result = pattern.sub(replacement, result)
+    return result
+
+
+def normalize_log_text(text: str) -> str:
+    if not text:
+        return ""
+    result = str(text)
+    for pattern, placeholder in _NORM_PATTERNS:
+        result = pattern.sub(placeholder, result)
+    return re.sub(r"\s+", " ", result).strip()
+
+
+def compute_fingerprint(message: str) -> str:
+    norm = normalize_log_text(message or "")
+    digest = hashlib.sha256(norm.encode("utf-8", errors="replace")).hexdigest()[:12]
+    return f"fp:{digest}"
+
+
+def compute_docker_event_fingerprint(event_type: str, exit_code: str = "") -> str:
+    key = f"docker_event:{event_type}:{exit_code}".strip(":")
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+    return f"fp:{digest}"
+
+
+class MultilineBuffer:
+    """Groups multiline stacktraces per container using a short timeout window."""
+
+    MAX_LINES = 60
+    MAX_BYTES = 8192
+
+    def __init__(self, timeout_ms: int = 350):
+        self.timeout_seconds = max(0.05, timeout_ms / 1000.0)
+        self._pending: Dict[str, Tuple[ParsedLogEvent, int, float]] = {}
+
+    @staticmethod
+    def _is_continuation(clean_line: str) -> bool:
+        if not clean_line or _OWN_LOG_PREFIX_RE.match(clean_line):
+            return False
+        return bool(_CONTINUATION_RE.match(clean_line))
+
+    @staticmethod
+    def _starts_multiline(event: ParsedLogEvent) -> bool:
+        if event.level in {"ERROR", "CRITICAL", "WARNING"}:
+            return True
+        return "Traceback (most recent call last):" in event.message
+
+    def feed(
+        self,
+        container_id: str,
+        event: ParsedLogEvent,
+        is_structured_json: bool,
+        now_mono: Optional[float] = None,
+    ) -> List[ParsedLogEvent]:
+        now = time.monotonic() if now_mono is None else now_mono
+        emitted: List[ParsedLogEvent] = []
+        pending = self._pending.get(container_id)
+
+        if is_structured_json:
+            if pending is not None:
+                emitted.append(self._pending.pop(container_id)[0])
+            emitted.append(event)
+            return emitted
+
+        if pending is not None:
+            parent_ev, line_count, _ = pending
+            if (
+                self._is_continuation(event.message)
+                and line_count < self.MAX_LINES
+                and len(parent_ev.message) + len(event.message) + 1 <= self.MAX_BYTES
+            ):
+                parent_ev.message = f"{parent_ev.message}\n{event.message}"
+                if event.level == "CRITICAL":
+                    parent_ev.level = "CRITICAL"
+                elif event.level == "ERROR" and parent_ev.level not in {
+                    "ERROR",
+                    "CRITICAL",
+                }:
+                    parent_ev.level = "ERROR"
+                self._pending[container_id] = (parent_ev, line_count + 1, now)
+                return emitted
+
+            emitted.append(self._pending.pop(container_id)[0])
+
+        if self._starts_multiline(event):
+            self._pending[container_id] = (event, 1, now)
+        else:
+            emitted.append(event)
+        return emitted
+
+    def flush_expired(self, now_mono: Optional[float] = None) -> List[ParsedLogEvent]:
+        now = time.monotonic() if now_mono is None else now_mono
+        emitted: List[ParsedLogEvent] = []
+        expired_ids = [
+            cid
+            for cid, (_, _, last_at) in self._pending.items()
+            if (now - last_at) >= self.timeout_seconds
+        ]
+        for cid in expired_ids:
+            emitted.append(self._pending.pop(cid)[0])
+        return emitted
+
+    def flush_container(self, container_id: str) -> Optional[ParsedLogEvent]:
+        item = self._pending.pop(container_id, None)
+        return item[0] if item is not None else None
+
+    def flush_all(self) -> List[ParsedLogEvent]:
+        emitted = [ev for ev, _, _ in self._pending.values()]
+        self._pending.clear()
+        return emitted

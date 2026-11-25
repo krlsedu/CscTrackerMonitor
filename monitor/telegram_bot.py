@@ -1,0 +1,314 @@
+import html
+import re
+import sys
+import threading
+from typing import Callable, Optional, Tuple
+
+import requests
+
+from monitor.ai_provider import AIProvider
+from monitor.alert_engine import TELEGRAM_MAX_LEN, truncate_escaped_html
+from monitor.config import MonitorConfig
+from monitor.storage import MonitorStorage
+
+_FP_RE = re.compile(r"\bfp:([0-9a-fA-F]{6,32})\b")
+_SVC_RE = re.compile(r"\bsvc:([^\s|]+)")
+
+
+def _stderr(msg: str) -> None:
+    try:
+        sys.stderr.write(f"[TelegramBot] {msg}\n")
+    except Exception:
+        pass
+
+
+def extract_alert_metadata(reply_text: Optional[str]) -> Optional[Tuple[str, str]]:
+    if not reply_text:
+        return None
+    fp_match = _FP_RE.search(reply_text)
+    svc_match = _SVC_RE.search(reply_text)
+    if not fp_match or not svc_match:
+        return None
+    return f"fp:{fp_match.group(1)}", svc_match.group(1).strip()
+
+
+class TelegramBot:
+    """Single Telegram polling listener for alert replies, commands, and NL queries."""
+
+    def __init__(
+        self,
+        config: MonitorConfig,
+        storage: MonitorStorage,
+        ai_provider: AIProvider,
+        get_monitored_count: Optional[Callable[[], int]] = None,
+    ):
+        self.config = config
+        self.storage = storage
+        self.ai_provider = ai_provider
+        self.get_monitored_count = get_monitored_count or (lambda: 0)
+
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._offset: Optional[int] = None
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.config.telegram_token and self.config.telegram_chat_id)
+
+    def start(self) -> None:
+        if not self.enabled or self._thread is not None:
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._poll_loop,
+            daemon=True,
+            name="telegram-bot-poller",
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+            self._thread = None
+
+    def _is_authorized(self, message: dict) -> bool:
+        chat = message.get("chat") or {}
+        if str(chat.get("id", "")) != str(self.config.telegram_chat_id):
+            return False
+        if self.config.telegram_allowed_user_ids:
+            sender = message.get("from") or {}
+            sender_id = str(sender.get("id", ""))
+            if sender_id not in self.config.telegram_allowed_user_ids:
+                return False
+        return True
+
+    def _poll_loop(self) -> None:
+        url = f"https://api.telegram.org/bot{self.config.telegram_token}/getUpdates"
+        while not self._stop_event.is_set():
+            params = {"timeout": 20, "allowed_updates": ["message"]}
+            if self._offset is not None:
+                params["offset"] = self._offset
+            try:
+                resp = requests.get(url, params=params, timeout=25)
+                if resp.status_code != 200:
+                    _stderr(f"getUpdates retornou HTTP {resp.status_code}")
+                    self._stop_event.wait(3.0)
+                    continue
+                payload = resp.json()
+                for update in payload.get("result", []):
+                    uid = update.get("update_id")
+                    if isinstance(uid, int):
+                        self._offset = uid + 1
+                    msg = update.get("message")
+                    if isinstance(msg, dict):
+                        self.handle_incoming_message(msg)
+            except Exception as exc:
+                if not self._stop_event.is_set():
+                    _stderr(f"Erro no polling Telegram: {exc}")
+                    self._stop_event.wait(3.0)
+
+    def handle_incoming_message(self, message: dict) -> Optional[str]:
+        reply = self.process_message(message)
+        if reply:
+            chat_id = (message.get("chat") or {}).get("id")
+            msg_id = message.get("message_id")
+            if chat_id is not None:
+                self._send_reply(str(chat_id), reply, reply_to_message_id=msg_id)
+        return reply
+
+    def process_message(self, message: dict) -> Optional[str]:
+        if not self._is_authorized(message):
+            return None
+
+        text = str(message.get("text") or "").strip()
+        if not text:
+            return None
+
+        reply_to = message.get("reply_to_message")
+        if isinstance(reply_to, dict):
+            meta = extract_alert_metadata(reply_to.get("text"))
+            if meta is not None:
+                fp, app_name = meta
+                return self._handle_alert_reply(
+                    alert_text=str(reply_to.get("text") or ""),
+                    user_reply=text,
+                    fingerprint=fp,
+                    app_name=app_name,
+                )
+
+        if text.startswith("/"):
+            return self._handle_command(text)
+
+        if not self.config.telegram_nl_enabled:
+            return None
+
+        snapshot = self.storage.build_nl_context_snapshot(hours=24)
+        answer = self.ai_provider.answer_stats_question(text, snapshot)
+        if not answer:
+            return "Não consegui consultar a IA no momento. Use /status, /erros ou /lentos."
+        return html.escape(answer, quote=False)
+
+    def _handle_alert_reply(
+        self, alert_text: str, user_reply: str, fingerprint: str, app_name: str
+    ) -> str:
+        parsed = self.ai_provider.parse_rule_command(alert_text, user_reply)
+        if parsed is None:
+            return (
+                "Não consegui interpretar o comando para criar/remover a regra. "
+                "Tente algo como: 'ignora esse erro', 'silencia por 7 dias', "
+                "'avisa se der 10x em 10 min' ou 'volta a avisar'."
+            )
+
+        action = parsed["action"]
+        scope = parsed["scope"]
+        target_svc = "global" if scope == "global" else app_name
+
+        if action == "remove":
+            deleted = self.storage.delete_rule(scope, target_svc, fingerprint)
+            if deleted:
+                return (
+                    f"✅ Regra removida para <code>{html.escape(fingerprint)}</code> "
+                    f"({html.escape(target_svc)})."
+                )
+            return (
+                f"ℹ️ Nenhuma regra ativa encontrada para <code>{html.escape(fingerprint)}</code> "
+                f"({html.escape(target_svc)})."
+            )
+
+        self.storage.upsert_rule(
+            scope=scope,
+            service_name=target_svc,
+            fingerprint=fingerprint,
+            action=action,
+            threshold=parsed.get("threshold"),
+            window_minutes=parsed.get("window_minutes"),
+            cooldown_minutes=parsed.get("cooldown_minutes"),
+            expires_at=parsed.get("expires_at"),
+            reason=parsed.get("reason"),
+        )
+
+        extra = ""
+        if action == "snooze" and parsed.get("expires_at"):
+            extra = f" até {parsed['expires_at']}"
+        elif action == "threshold":
+            extra = f" ({parsed['threshold']}x em {parsed['window_minutes']}m, cooldown {parsed['cooldown_minutes']}m)"
+
+        return (
+            f"✅ Regra <b>{html.escape(action)}</b> aplicada em "
+            f"<code>{html.escape(target_svc)}</code> para "
+            f"<code>{html.escape(fingerprint)}</code>{html.escape(extra)}."
+        )
+
+    def _handle_command(self, text: str) -> str:
+        parts = text.split(None, 1)
+        cmd = parts[0].split("@", 1)[0].lower()
+        arg = parts[1].strip() if len(parts) > 1 else None
+
+        if cmd in {"/ajuda", "/help", "/start"}:
+            return (
+                "<b>CscTrackerMonitor — Comandos</b>\n"
+                "• <code>/status</code> — resumo das últimas 24h\n"
+                "• <code>/erros [app]</code> — top erros agrupados por fingerprint\n"
+                "• <code>/lentos [app]</code> — endpoints HTTP com maior latência\n"
+                "• <code>/regras</code> — regras ativas de supressão/threshold\n"
+                "• <b>Reply</b> em um alerta — cria ou remove regra via linguagem natural\n"
+                "• Pergunta livre no grupo — responde usando resumo do SQLite + IA"
+            )
+
+        if cmd == "/status":
+            summary = self.storage.get_status_summary(hours=24)
+            rules = self.storage.list_active_rules()
+            levels = summary["levels"]
+            lines = [
+                f"📊 <b>Status (últimas 24h)</b>",
+                f"🐳 Containers monitorados: <b>{self.get_monitored_count()}</b> | Regras ativas: <b>{len(rules)}</b>",
+                f"📝 Logs: ERROR={levels.get('ERROR', 0)} | CRITICAL={levels.get('CRITICAL', 0)} | WARN={levels.get('WARNING', 0)} | INFO={levels.get('INFO', 0)}",
+            ]
+            if summary["top_apps"]:
+                lines.append("\n<b>Top Apps:</b>")
+                for app_row in summary["top_apps"][:5]:
+                    lines.append(
+                        f"• <code>{html.escape(app_row['app_name'])}</code>: "
+                        f"{app_row['errors']} erros / {app_row['total']} logs"
+                    )
+            if summary["docker_events"]:
+                ev_str = ", ".join(
+                    f"{e['event_type']}={e['total']}" for e in summary["docker_events"]
+                )
+                lines.append(f"\n⚙️ Eventos Docker: <code>{html.escape(ev_str)}</code>")
+            return "\n".join(lines)
+
+        if cmd == "/erros":
+            rows = self.storage.get_top_errors(hours=24, app_name=arg, limit=8)
+            if not rows:
+                suffix = f" para <code>{html.escape(arg)}</code>" if arg else ""
+                return f"✅ Nenhum erro registrado nas últimas 24h{suffix}."
+            lines = ["🚨 <b>Top Erros (últimas 24h)</b>"]
+            for row in rows:
+                sample = (row["last_sample"] or "").splitlines()[0][:90]
+                lines.append(
+                    f"• <b>{row['count']}x</b> [{html.escape(row['level'])}] "
+                    f"<code>{html.escape(row['app_name'])}</code> "
+                    f"<code>{html.escape(row['fingerprint'])}</code>\n"
+                    f"  <i>{html.escape(sample)}</i>"
+                )
+            return "\n".join(lines)
+
+        if cmd == "/lentos":
+            rows = self.storage.get_slowest_endpoints(hours=24, app_name=arg, limit=8)
+            if not rows:
+                suffix = f" para <code>{html.escape(arg)}</code>" if arg else ""
+                return f"ℹ️ Sem métricas HTTP nas últimas 24h{suffix}."
+            lines = ["🐢 <b>Endpoints Mais Lentos (últimas 24h)</b>"]
+            for row in rows:
+                lines.append(
+                    f"• <code>{html.escape(row['app_name'])}</code> "
+                    f"<b>{html.escape(row['method'])} {html.escape(row['path'])}</b>\n"
+                    f"  avg=<code>{row['avg_seconds']:.3f}s</code> | "
+                    f"max=<code>{row['max_seconds']:.3f}s</code> | "
+                    f"reqs={row['total_requests']} | 5xx={row['err_5xx']}"
+                )
+            return "\n".join(lines)
+
+        if cmd == "/regras":
+            rules = self.storage.list_active_rules()
+            if not rules:
+                return "ℹ️ Nenhuma regra ativa no momento."
+            lines = ["🛡️ <b>Regras Ativas</b>"]
+            for r in rules[:15]:
+                detail = ""
+                if r["action"] == "snooze" and r.get("expires_at"):
+                    detail = f" até {r['expires_at']}"
+                elif r["action"] == "threshold":
+                    detail = f" ({r['threshold']}x/{r['window_minutes']}m)"
+                lines.append(
+                    f"• <b>{html.escape(r['action'])}</b> "
+                    f"<code>{html.escape(r['service_name'])}</code> "
+                    f"<code>{html.escape(r['fingerprint'])}</code>{html.escape(detail)}"
+                )
+            return "\n".join(lines)
+
+        return "Comando não reconhecido. Use /ajuda para ver os comandos disponíveis."
+
+    def _send_reply(
+        self, chat_id: str, text: str, reply_to_message_id: Optional[int] = None
+    ) -> None:
+        safe_text = truncate_escaped_html(text, TELEGRAM_MAX_LEN)
+        payload = {
+            "chat_id": chat_id,
+            "text": safe_text,
+            "parse_mode": "HTML",
+        }
+        if reply_to_message_id is not None:
+            payload["reply_to_message_id"] = reply_to_message_id
+        try:
+            resp = requests.post(
+                f"https://api.telegram.org/bot{self.config.telegram_token}/sendMessage",
+                json=payload,
+                timeout=10,
+            )
+            if resp.status_code >= 400:
+                _stderr(f"Erro ao responder Telegram HTTP {resp.status_code}")
+        except Exception as exc:
+            _stderr(f"Falha ao enviar resposta Telegram: {exc}")

@@ -1,0 +1,23 @@
+services:
+  monitor:
+    build: .
+    container_name: csctracker-monitor
+    restart: unless-stopped
+    stop_grace_period: 35s
+    ports:
+      - "5000:5000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./data:/app/data
+    environment:
+      - PORT=5000
+      - MONITOR_DB_PATH=/app/data/monitor.db
+      - MONITOR_OPT_OUT_LABEL=logmonitor.enabled
+      - AI_PROVIDER=csctracker
+      - AI_URL=http://ai-processor:5000/analyze
+      # - TOKEN_CSCTRACKER=...
+      # - TELEGRAM_MONITOR_TOKEN=...
+      # - TELEGRAM_MONITOR_CHAT_ID=...
+      # - TELEGRAM_ALLOWED_USER_IDS=...
+    labels:
+      - "logmonitor.enabled=false"
