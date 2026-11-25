@@ -1,14 +1,13 @@
-Release Notes - v26.48.002
+Release Notes - v26.48.003
 
-Abaixo estão as notas de atualização para a versão v26.48.002. Esta versão introduz a primeira versão funcional do CscTrackerMonitor, uma solução completa e resiliente para observabilidade e monitoramento em tempo real de contêineres Docker integrada a alertas via Telegram e análise por IA. A entrega contempla toda a esteira de monitoramento, desde a captura e parsing de logs e métricas até o armazenamento estruturado e automações de CI/CD, além de ajustes operacionais de nomenclatura para deploy.
+Abaixo estão as notas de atualização para a versão v26.48.003. Esta versão tem como objetivo simplificar a captura de saída de contêineres no monitor Docker, eliminando a dependência do parâmetro `demux` na leitura de logs. A mudança previne comportamentos inesperados no fluxo de processamento de streams e reforça a estabilidade do serviço com a expansão da suíte de testes automatizados e atualização da documentação técnica.
 
 ## 🚀 Features
-* **CscTrackerMonitor:** Implementação inicial da solução completa de monitoramento (v1), incluindo o observador de eventos e logs de contêineres Docker (`docker_watcher.py`), mecanismo de regras e disparo de notificações (`alert_engine.py`), integração com bot do Telegram para alertas em tempo real (`telegram_bot.py`), provedor de inteligência artificial para diagnósticos automatizados (`ai_provider.py`), camada de persistência (`storage.py`) e parser estruturado de eventos (`parser.py`). Essa arquitetura robusta viabiliza a detecção proativa de falhas, análise automatizada de incidentes e maior estabilidade na operação das aplicações monitoradas (`app.py`).
-  * *Commit: `8250d3e` | Autor: @krlsedu*
+*(Nenhuma alteração desta categoria nesta versão)*
 
 ## 🐛 Fixes
-* **Configuração Docker:** Correção do identificador de imagem e container definido no arquivo de parametrização de deploy. A alteração sana divergências na nomenclatura esperada pelas rotinas de build e implantação contínua, assegurando que as pipelines de orquestração referenciem e publiquem o contêiner corretamente no ambiente de execução (`docker_name.txt`).
-  * *Commit: `3b09761` | Autor: @krlsedu*
+*(Nenhuma alteração desta categoria nesta versão)*
 
 ## 🔧 Chore
-*(Nenhuma alteração desta categoria nesta versão)*
+* **Monitor / Docker Watcher:** Remoção do parâmetro `demux` na chamada do método `container.logs`, unificando a leitura dos streams de stdout e stderr em um único fluxo contínuo. A utilização anterior de demultiplexação introduzia complexidade desnecessária e potenciais falhas no tratamento de tuplas de saída durante a captura de logs pelo watcher. Com essa refatoração, o fluxo de consumo de logs torna-se mais resiliente e padronizado, acompanhado de uma ampliação substancial na cobertura de testes unitários para validar múltiplos cenários de captura e da documentação do gotcha associado (`monitor/docker_watcher.py`).
+  * *Commit: `1939964` | Autor: @krlsedu*
