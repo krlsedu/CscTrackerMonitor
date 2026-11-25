@@ -1,13 +1,13 @@
-Release Notes - v26.48.003
+Release Notes - v26.48.004
 
-Abaixo estão as notas de atualização para a versão v26.48.003. Esta versão tem como objetivo simplificar a captura de saída de contêineres no monitor Docker, eliminando a dependência do parâmetro `demux` na leitura de logs. A mudança previne comportamentos inesperados no fluxo de processamento de streams e reforça a estabilidade do serviço com a expansão da suíte de testes automatizados e atualização da documentação técnica.
+Abaixo estão as notas de atualização para a versão v26.48.004. Esta versão foca na melhoria da observabilidade e no monitoramento da aplicação com a introdução de uma nova rota dedicada à coleta de métricas e status operacional. A entrega inclui a implementação completa da infraestrutura de testes automatizados para validar a integridade dos dados expostos, garantindo maior confiabilidade e visibilidade para a sustentação do serviço.
 
 ## 🚀 Features
-*(Nenhuma alteração desta categoria nesta versão)*
+* **Monitoramento / Métricas:** Implementação do novo endpoint `GET /stats`, responsável por expor dados estatísticos e métricas operacionais consolidadas da aplicação, permitindo que ferramentas externas de monitoramento e equipes de operação acompanhem a saúde e o desempenho do serviço em tempo real. A alteração inclui a definição dos esquemas de dados da rota e a cobertura completa de testes unitários/integrados para assegurar o payload de resposta correto (`app.py`).
+  * *Commit: `95bfb1a` | Autor: @krlsedu*
 
 ## 🐛 Fixes
 *(Nenhuma alteração desta categoria nesta versão)*
 
 ## 🔧 Chore
-* **Monitor / Docker Watcher:** Remoção do parâmetro `demux` na chamada do método `container.logs`, unificando a leitura dos streams de stdout e stderr em um único fluxo contínuo. A utilização anterior de demultiplexação introduzia complexidade desnecessária e potenciais falhas no tratamento de tuplas de saída durante a captura de logs pelo watcher. Com essa refatoração, o fluxo de consumo de logs torna-se mais resiliente e padronizado, acompanhado de uma ampliação substancial na cobertura de testes unitários para validar múltiplos cenários de captura e da documentação do gotcha associado (`monitor/docker_watcher.py`).
-  * *Commit: `1939964` | Autor: @krlsedu*
+*(Nenhuma alteração desta categoria nesta versão)*
