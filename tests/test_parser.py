@@ -33,6 +33,7 @@ class TestParser(unittest.TestCase):
         self.assertTrue(is_json_py)
         self.assertEqual(ev_py.level, "INFO")
         self.assertEqual(ev_py.app_name, "CscTrackerBff")
+        self.assertEqual(ev_py.service_name, "bff-externo")
         self.assertIsNotNone(ev_py.http_metric)
         self.assertEqual(ev_py.http_metric.method, "GET")
         self.assertEqual(ev_py.http_metric.path, "/users/:id/orders/:uuid")

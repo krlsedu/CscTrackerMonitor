@@ -61,6 +61,10 @@ def get_stats():
     limit = _bounded_int_arg("limit", default=10, minimum=1, maximum=100)
     raw_app = request.args.get("app")
     app_filter = raw_app.strip() if isinstance(raw_app, str) and raw_app.strip() else None
+    raw_svc = request.args.get("service")
+    service_filter = (
+        raw_svc.strip() if isinstance(raw_svc, str) and raw_svc.strip() else None
+    )
 
     watcher = _runtime.get("watcher")
     storage = _runtime.get("storage")
@@ -74,6 +78,7 @@ def get_stats():
                     "monitored_containers": count,
                     "hours": hours,
                     "app_filter": app_filter,
+                    "service_filter": service_filter,
                     "summary": {
                         "hours": hours,
                         "levels": {},
@@ -95,12 +100,19 @@ def get_stats():
                 "monitored_containers": count,
                 "hours": hours,
                 "app_filter": app_filter,
+                "service_filter": service_filter,
                 "summary": storage.get_status_summary(hours=hours),
                 "top_errors": storage.get_top_errors(
-                    hours=hours, app_name=app_filter, limit=limit
+                    hours=hours,
+                    app_name=app_filter,
+                    service_name=service_filter,
+                    limit=limit,
                 ),
                 "slowest_endpoints": storage.get_slowest_endpoints(
-                    hours=hours, app_name=app_filter, limit=limit
+                    hours=hours,
+                    app_name=app_filter,
+                    service_name=service_filter,
+                    limit=limit,
                 ),
                 "active_rules": storage.list_active_rules(),
             }

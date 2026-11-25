@@ -390,7 +390,9 @@ class DockerWatcher:
         raw_line: str,
         checkpoint_ns: int,
     ) -> None:
-        parsed, is_json = parse_log_line(raw_line, default_app, cname)
+        parsed, is_json = parse_log_line(
+            raw_line, default_app, cname, service_name=default_app
+        )
         if checkpoint_ns > 0 and parsed.ts_ns <= checkpoint_ns:
             return
 
@@ -404,10 +406,17 @@ class DockerWatcher:
             self._process_consolidated_event(cid, ev)
 
     def _process_consolidated_event(self, cid: str, ev: ParsedLogEvent) -> None:
-        self.storage.record_log(ev.ts, ev.app_name, ev.container_name, ev.level)
-        self.storage.update_checkpoint(cid, ev.container_name, ev.app_name, ev.ts_ns)
+        svc = ev.service_name or ev.app_name
+        self.storage.record_log(
+            ev.ts, ev.app_name, ev.container_name, ev.level, service_name=svc
+        )
+        self.storage.update_checkpoint(
+            cid, ev.container_name, ev.app_name, ev.ts_ns, service_name=svc
+        )
         if ev.http_metric is not None:
-            self.storage.record_http(ev.ts, ev.app_name, ev.http_metric)
+            self.storage.record_http(
+                ev.ts, ev.app_name, ev.http_metric, service_name=svc
+            )
 
         is_error = ev.level in {"ERROR", "CRITICAL"}
         fp = ""
@@ -421,15 +430,18 @@ class DockerWatcher:
                 level=ev.level,
                 ts=ev.ts,
                 sample=sanitized_sample,
+                service_name=svc,
             )
 
         # Real-time Prometheus counters/histograms and Telegram alerts apply only from boot_ts onward
         if ev.ts < self.boot_ts:
             return
 
-        self.metrics.record_log(ev.app_name, ev.container_name, ev.level)
+        self.metrics.record_log(
+            ev.app_name, ev.container_name, ev.level, service=svc
+        )
         if ev.http_metric is not None:
-            self.metrics.record_http(ev.app_name, ev.http_metric)
+            self.metrics.record_http(ev.app_name, ev.http_metric, service=svc)
 
         if is_error:
             self.alert_engine.handle_alert(
@@ -438,6 +450,7 @@ class DockerWatcher:
                 fingerprint=fp,
                 level=ev.level,
                 raw_message=sanitized_sample,
+                service_name=svc,
             )
 
     def _run_multiline_flusher(self) -> None:
@@ -505,10 +518,9 @@ class DockerWatcher:
         ):
             return
 
+        service_name = resolve_container_service_name(cname, attrs)
         with self._workers_lock:
-            app_name = self._container_app_map.get(cid) or resolve_container_service_name(
-                cname, attrs
-            )
+            app_name = self._container_app_map.get(cid) or service_name
 
         ev_time = event.get("time")
         ts = (
@@ -526,9 +538,12 @@ class DockerWatcher:
             event_type=base_action,
             exit_code=exit_code,
             details=reason_txt or action_raw,
+            service_name=service_name,
         )
         if ts >= self.boot_ts:
-            self.metrics.record_docker_event(app_name, cname, base_action)
+            self.metrics.record_docker_event(
+                app_name, cname, base_action, service=service_name
+            )
 
         if base_action == "start":
             try:
@@ -548,6 +563,7 @@ class DockerWatcher:
                 level="CRITICAL",
                 ts=ts,
                 sample=alert_msg,
+                service_name=service_name,
             )
             self.alert_engine.handle_alert(
                 app_name=app_name,
@@ -555,4 +571,5 @@ class DockerWatcher:
                 fingerprint=fp,
                 level="CRITICAL",
                 raw_message=alert_msg,
+                service_name=service_name,
             )

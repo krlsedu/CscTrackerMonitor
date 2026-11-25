@@ -226,10 +226,16 @@ class TelegramBot:
                 f"📝 Logs: ERROR={levels.get('ERROR', 0)} | CRITICAL={levels.get('CRITICAL', 0)} | WARN={levels.get('WARNING', 0)} | INFO={levels.get('INFO', 0)}",
             ]
             if summary["top_apps"]:
-                lines.append("\n<b>Top Apps:</b>")
+                lines.append("\n<b>Top Apps / Serviços:</b>")
                 for app_row in summary["top_apps"][:5]:
+                    svc = app_row.get("service_name") or ""
+                    label = (
+                        f"{app_row['app_name']} ({svc})"
+                        if svc and svc != app_row["app_name"]
+                        else app_row["app_name"]
+                    )
                     lines.append(
-                        f"• <code>{html.escape(app_row['app_name'])}</code>: "
+                        f"• <code>{html.escape(label)}</code>: "
                         f"{app_row['errors']} erros / {app_row['total']} logs"
                     )
             if summary["docker_events"]:
@@ -240,30 +246,42 @@ class TelegramBot:
             return "\n".join(lines)
 
         if cmd == "/erros":
-            rows = self.storage.get_top_errors(hours=24, app_name=arg, limit=8)
+            rows = self.storage.get_top_errors(hours=24, match_any=arg, limit=8)
             if not rows:
                 suffix = f" para <code>{html.escape(arg)}</code>" if arg else ""
                 return f"✅ Nenhum erro registrado nas últimas 24h{suffix}."
             lines = ["🚨 <b>Top Erros (últimas 24h)</b>"]
             for row in rows:
                 sample = (row["last_sample"] or "").splitlines()[0][:90]
+                svc = row.get("service_name") or ""
+                label = (
+                    f"{row['app_name']} ({svc})"
+                    if svc and svc != row["app_name"]
+                    else row["app_name"]
+                )
                 lines.append(
                     f"• <b>{row['count']}x</b> [{html.escape(row['level'])}] "
-                    f"<code>{html.escape(row['app_name'])}</code> "
+                    f"<code>{html.escape(label)}</code> "
                     f"<code>{html.escape(row['fingerprint'])}</code>\n"
                     f"  <i>{html.escape(sample)}</i>"
                 )
             return "\n".join(lines)
 
         if cmd == "/lentos":
-            rows = self.storage.get_slowest_endpoints(hours=24, app_name=arg, limit=8)
+            rows = self.storage.get_slowest_endpoints(hours=24, match_any=arg, limit=8)
             if not rows:
                 suffix = f" para <code>{html.escape(arg)}</code>" if arg else ""
                 return f"ℹ️ Sem métricas HTTP nas últimas 24h{suffix}."
             lines = ["🐢 <b>Endpoints Mais Lentos (últimas 24h)</b>"]
             for row in rows:
+                svc = row.get("service_name") or ""
+                label = (
+                    f"{row['app_name']} ({svc})"
+                    if svc and svc != row["app_name"]
+                    else row["app_name"]
+                )
                 lines.append(
-                    f"• <code>{html.escape(row['app_name'])}</code> "
+                    f"• <code>{html.escape(label)}</code> "
                     f"<b>{html.escape(row['method'])} {html.escape(row['path'])}</b>\n"
                     f"  avg=<code>{row['avg_seconds']:.3f}s</code> | "
                     f"max=<code>{row['max_seconds']:.3f}s</code> | "

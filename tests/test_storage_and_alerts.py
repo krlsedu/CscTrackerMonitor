@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 import os
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
@@ -148,6 +149,175 @@ class TestStorageMetricsAndAlerts(unittest.TestCase):
         self.assertIn('path="/:other"', output)
         self.assertNotIn('path="/p3"', output)
         self.assertIn("monitor_monitored_containers 3.0", output)
+
+    def test_same_app_name_separated_by_service_name(self):
+        now = datetime.now(timezone.utc)
+        self.storage.record_log(
+            now, "CscTrackerBff", "bff-1", "ERROR", service_name="bff"
+        )
+        self.storage.record_log(
+            now, "CscTrackerBff", "bff-ext-1", "ERROR", service_name="bff-externo"
+        )
+        self.storage.record_http(
+            now,
+            "CscTrackerBff",
+            HttpMetric("GET", "/a", 200, 0.4),
+            service_name="bff",
+        )
+        self.storage.record_http(
+            now,
+            "CscTrackerBff",
+            HttpMetric("GET", "/a", 200, 0.1),
+            service_name="bff-externo",
+        )
+        self.storage.record_error(
+            "fp:same123", "CscTrackerBff", "ERROR", now, "Err 1", service_name="bff"
+        )
+        self.storage.record_error(
+            "fp:same123",
+            "CscTrackerBff",
+            "ERROR",
+            now,
+            "Err 2",
+            service_name="bff-externo",
+        )
+
+        summary = self.storage.get_status_summary(hours=24)
+        svc_set = {(r["app_name"], r["service_name"]) for r in summary["top_apps"]}
+        self.assertEqual(
+            svc_set,
+            {("CscTrackerBff", "bff"), ("CscTrackerBff", "bff-externo")},
+        )
+        only_ext = self.storage.get_top_errors(
+            hours=24, app_name="CscTrackerBff", service_name="bff-externo"
+        )
+        self.assertEqual(len(only_ext), 1)
+        self.assertEqual(only_ext[0]["service_name"], "bff-externo")
+
+        slow_all = self.storage.get_slowest_endpoints(hours=24)
+        self.assertEqual(len(slow_all), 2)
+        self.assertEqual(slow_all[0]["service_name"], "bff")
+        self.assertEqual(slow_all[1]["service_name"], "bff-externo")
+
+    def test_sqlite_auto_migration_from_v1_schema_without_service_name(self):
+        with tempfile.TemporaryDirectory() as mig_dir:
+            legacy_db = os.path.join(mig_dir, "legacy.db")
+            conn = sqlite3.connect(legacy_db)
+            conn.executescript(
+                """
+                CREATE TABLE rules (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    scope TEXT NOT NULL,
+                    service_name TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    threshold INTEGER,
+                    window_minutes INTEGER,
+                    cooldown_minutes INTEGER,
+                    expires_at TEXT,
+                    reason TEXT,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(scope, service_name, fingerprint)
+                );
+                CREATE TABLE container_checkpoints (
+                    container_id TEXT PRIMARY KEY,
+                    container_name TEXT NOT NULL,
+                    app_name TEXT NOT NULL,
+                    last_ts_ns INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE error_fingerprints (
+                    fingerprint TEXT NOT NULL,
+                    app_name TEXT NOT NULL,
+                    level TEXT NOT NULL,
+                    first_seen TEXT NOT NULL,
+                    last_seen TEXT NOT NULL,
+                    count INTEGER NOT NULL,
+                    last_sample TEXT NOT NULL,
+                    ai_summary TEXT,
+                    PRIMARY KEY(fingerprint, app_name)
+                );
+                CREATE TABLE log_stats_buckets (
+                    bucket_ts TEXT NOT NULL,
+                    app_name TEXT NOT NULL,
+                    container_name TEXT NOT NULL,
+                    level TEXT NOT NULL,
+                    count INTEGER NOT NULL,
+                    PRIMARY KEY(bucket_ts, app_name, container_name, level)
+                );
+                CREATE TABLE http_endpoint_stats (
+                    bucket_ts TEXT NOT NULL,
+                    app_name TEXT NOT NULL,
+                    method TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    status_class TEXT NOT NULL,
+                    count INTEGER NOT NULL,
+                    duration_sum REAL NOT NULL,
+                    duration_max REAL NOT NULL,
+                    PRIMARY KEY(bucket_ts, app_name, method, path, status_class)
+                );
+                CREATE TABLE docker_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts TEXT NOT NULL,
+                    app_name TEXT NOT NULL,
+                    container_name TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    exit_code TEXT,
+                    details TEXT
+                );
+                """
+            )
+            now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            bucket_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:00Z")
+            conn.execute(
+                "INSERT INTO container_checkpoints VALUES ('c1', 'legacy-1', 'LegacyApp', 12345, ?)",
+                (now_iso,),
+            )
+            conn.execute(
+                "INSERT INTO log_stats_buckets VALUES (?, 'LegacyApp', 'legacy-1', 'ERROR', 4)",
+                (bucket_iso,),
+            )
+            conn.execute(
+                "INSERT INTO http_endpoint_stats VALUES (?, 'LegacyApp', 'GET', '/ping', '2xx', 10, 2.0, 0.5)",
+                (bucket_iso,),
+            )
+            conn.execute(
+                "INSERT INTO error_fingerprints VALUES ('fp:leg1', 'LegacyApp', 'ERROR', ?, ?, 4, 'Legacy boom', NULL)",
+                (now_iso, now_iso),
+            )
+            conn.execute(
+                "INSERT INTO docker_events (ts, app_name, container_name, event_type, exit_code, details) VALUES (?, 'LegacyApp', 'legacy-1', 'start', '', 'start')",
+                (now_iso,),
+            )
+            conn.commit()
+            conn.close()
+
+            migrated = MonitorStorage(legacy_db, retention_days=30)
+            try:
+                self.assertEqual(migrated.get_checkpoint("c1"), 12345)
+                errs = migrated.get_top_errors(hours=24)
+                self.assertEqual(len(errs), 1)
+                self.assertEqual(errs[0]["app_name"], "LegacyApp")
+                self.assertEqual(errs[0]["service_name"], "LegacyApp")
+
+                # Can now insert same app_name with a distinct service_name
+                now = datetime.now(timezone.utc)
+                migrated.record_error(
+                    "fp:leg1",
+                    "LegacyApp",
+                    "ERROR",
+                    now,
+                    "New svc boom",
+                    service_name="legacy-worker",
+                )
+                errs_after = migrated.get_top_errors(hours=24)
+                self.assertEqual(len(errs_after), 2)
+                self.assertEqual(
+                    {r["service_name"] for r in errs_after},
+                    {"LegacyApp", "legacy-worker"},
+                )
+            finally:
+                migrated.close()
 
 
 if __name__ == "__main__":

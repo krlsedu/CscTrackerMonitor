@@ -86,9 +86,9 @@ class AlertEngine:
         self.seen_max_size = max(1, seen_max_size)
 
         self._lock = threading.Lock()
-        self._seen_fingerprints: OrderedDict[Tuple[str, str], float] = OrderedDict()
-        self._occurrences: Dict[Tuple[str, str], deque] = {}
-        self._cooldown_until: Dict[Tuple[str, str], float] = {}
+        self._seen_fingerprints: OrderedDict[Tuple[str, str, str], float] = OrderedDict()
+        self._occurrences: Dict[Tuple[str, str, str], deque] = {}
+        self._cooldown_until: Dict[Tuple[str, str, str], float] = {}
         self._dispatch_semaphore = threading.Semaphore(4)
 
     @property
@@ -96,10 +96,13 @@ class AlertEngine:
         return bool(self.config.telegram_token and self.config.telegram_chat_id)
 
     @staticmethod
-    def is_ai_allowed_for_app(app_name: str) -> bool:
-        return _normalize_service_id(app_name) not in ANTI_LOOP_SERVICES
+    def is_ai_allowed_for_app(app_name: str, service_name: str = "") -> bool:
+        return (
+            _normalize_service_id(app_name) not in ANTI_LOOP_SERVICES
+            and _normalize_service_id(service_name) not in ANTI_LOOP_SERVICES
+        )
 
-    def _touch_seen(self, key: Tuple[str, str], now_mono: float) -> None:
+    def _touch_seen(self, key: Tuple[str, str, str], now_mono: float) -> None:
         self._seen_fingerprints[key] = now_mono
         self._seen_fingerprints.move_to_end(key)
         while len(self._seen_fingerprints) > self.seen_max_size:
@@ -114,13 +117,17 @@ class AlertEngine:
         level: str,
         now_mono: Optional[float] = None,
         now_utc: Optional[datetime] = None,
+        service_name: str = "",
     ) -> Tuple[bool, str, int]:
         if not fingerprint:
             return False, "empty_fingerprint", 0
 
+        svc = (service_name or app_name).strip()
         mono = time.monotonic() if now_mono is None else now_mono
-        rule = self.storage.get_effective_rule(app_name, fingerprint, now_utc=now_utc)
-        key = (app_name, fingerprint)
+        rule = self.storage.get_effective_rule(
+            app_name, fingerprint, now_utc=now_utc, service_name=svc
+        )
+        key = (app_name, svc, fingerprint)
         norm_level = (level or "ERROR").upper()
 
         with self._lock:
@@ -200,21 +207,26 @@ class AlertEngine:
         ai_summary: Optional[str] = None,
         reason: str = "",
         count: int = 1,
+        service_name: str = "",
     ) -> str:
+        svc = (service_name or app_name).strip()
         safe_app = html.escape(app_name, quote=False)
+        safe_svc = html.escape(svc, quote=False)
         safe_container = html.escape(container_name, quote=False)
         safe_level = html.escape((level or "ERROR").upper(), quote=False)
         safe_fp = html.escape(fingerprint, quote=False)
 
         emoji = "🚨" if safe_level == "CRITICAL" else "⚠️"
         header_lines = [f"{emoji} <b>{safe_level}</b> em <code>{safe_app}</code>"]
-        if container_name and container_name != app_name:
+        if svc and svc != app_name:
+            header_lines.append(f"🧩 Serviço: <code>{safe_svc}</code>")
+        if container_name and container_name not in {app_name, svc}:
             header_lines.append(f"🐳 Container: <code>{safe_container}</code>")
         if count > 1 or reason in {"known_threshold", "rule_threshold"}:
             header_lines.append(f"🔁 Recorrência: {count}x na janela")
 
         header = "\n".join(header_lines)
-        footer = f"🔖 {safe_fp} | svc:{safe_app}"
+        footer = f"🔖 {safe_fp} | svc:{safe_svc}"
 
         ai_section = ""
         if ai_summary:
@@ -263,6 +275,7 @@ class AlertEngine:
     def _dispatch(
         self,
         app_name: str,
+        service_name: str,
         container_name: str,
         fingerprint: str,
         level: str,
@@ -271,11 +284,13 @@ class AlertEngine:
         count: int,
     ) -> None:
         ai_summary = None
-        if self.is_ai_allowed_for_app(app_name):
+        if self.is_ai_allowed_for_app(app_name, service_name):
             ai_summary = self.ai_provider.triage_error(app_name, level, sanitized_body)
             if ai_summary:
                 ai_summary = sanitize_sensitive_data(ai_summary)
-                self.storage.update_error_ai_summary(fingerprint, app_name, ai_summary)
+                self.storage.update_error_ai_summary(
+                    fingerprint, app_name, ai_summary, service_name=service_name
+                )
 
         msg = self.format_telegram_message(
             app_name=app_name,
@@ -286,9 +301,10 @@ class AlertEngine:
             ai_summary=ai_summary,
             reason=reason,
             count=count,
+            service_name=service_name,
         )
         if self._send_telegram(msg) and self.metrics is not None:
-            self.metrics.record_alert(app_name, level, reason)
+            self.metrics.record_alert(app_name, level, reason, service=service_name)
 
     def handle_alert(
         self,
@@ -299,16 +315,19 @@ class AlertEngine:
         raw_message: str,
         now_mono: Optional[float] = None,
         now_utc: Optional[datetime] = None,
+        service_name: str = "",
     ) -> bool:
         if not self.telegram_enabled:
             return False
 
+        svc = (service_name or app_name).strip()
         should_send, reason, count = self.should_alert(
             app_name=app_name,
             fingerprint=fingerprint,
             level=level,
             now_mono=now_mono,
             now_utc=now_utc,
+            service_name=svc,
         )
         if not should_send:
             return False
@@ -317,6 +336,7 @@ class AlertEngine:
         if not self.async_dispatch:
             self._dispatch(
                 app_name=app_name,
+                service_name=svc,
                 container_name=container_name,
                 fingerprint=fingerprint,
                 level=level,
@@ -334,6 +354,7 @@ class AlertEngine:
             try:
                 self._dispatch(
                     app_name=app_name,
+                    service_name=svc,
                     container_name=container_name,
                     fingerprint=fingerprint,
                     level=level,

@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 import os
 import sqlite3
 import threading
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from monitor.parser import HttpMetric
 
@@ -40,6 +40,16 @@ def _normalize_fp(fp: str) -> str:
     return cleaned if cleaned.startswith("fp:") else f"fp:{cleaned}"
 
 
+def _resolve_svc(app_name: str, service_name: Optional[str]) -> str:
+    return (service_name or app_name or "").strip()
+
+
+def _format_app_service(app_name: str, service_name: Optional[str]) -> str:
+    if service_name and service_name != app_name:
+        return f"{app_name} ({service_name})"
+    return app_name
+
+
 class MonitorStorage:
     """Thread-safe SQLite WAL storage with in-RAM batch accumulator for stats."""
 
@@ -56,11 +66,102 @@ class MonitorStorage:
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
 
-        self._checkpoints: Dict[str, Tuple[str, str, int]] = {}
-        self._log_buckets: Dict[Tuple[str, str, str, str], int] = {}
-        self._http_buckets: Dict[Tuple[str, str, str, str, str], List[float]] = {}
-        self._error_updates: Dict[Tuple[str, str], dict] = {}
-        self._docker_events: List[Tuple[str, str, str, str, str, str]] = []
+        self._checkpoints: Dict[str, Tuple[str, str, str, int]] = {}
+        self._log_buckets: Dict[Tuple[str, str, str, str, str], int] = {}
+        self._http_buckets: Dict[Tuple[str, str, str, str, str, str], List[float]] = {}
+        self._error_updates: Dict[Tuple[str, str, str], dict] = {}
+        self._docker_events: List[Tuple[str, str, str, str, str, str, str]] = []
+
+    @staticmethod
+    def _table_columns(cur: sqlite3.Cursor, table: str) -> Set[str]:
+        rows = cur.execute(f"PRAGMA table_info({table})").fetchall()
+        return {row[1] for row in rows}
+
+    def _migrate_add_service_name(self, cur: sqlite3.Cursor) -> None:
+        if "service_name" not in self._table_columns(cur, "container_checkpoints"):
+            cur.execute(
+                "ALTER TABLE container_checkpoints ADD COLUMN service_name TEXT NOT NULL DEFAULT ''"
+            )
+            cur.execute(
+                "UPDATE container_checkpoints SET service_name = app_name WHERE service_name = ''"
+            )
+
+        if "service_name" not in self._table_columns(cur, "docker_events"):
+            cur.execute(
+                "ALTER TABLE docker_events ADD COLUMN service_name TEXT NOT NULL DEFAULT ''"
+            )
+            cur.execute(
+                "UPDATE docker_events SET service_name = app_name WHERE service_name = ''"
+            )
+
+        if "service_name" not in self._table_columns(cur, "error_fingerprints"):
+            cur.executescript(
+                """
+                CREATE TABLE error_fingerprints_new (
+                    fingerprint TEXT NOT NULL,
+                    app_name TEXT NOT NULL,
+                    service_name TEXT NOT NULL DEFAULT '',
+                    level TEXT NOT NULL,
+                    first_seen TEXT NOT NULL,
+                    last_seen TEXT NOT NULL,
+                    count INTEGER NOT NULL,
+                    last_sample TEXT NOT NULL,
+                    ai_summary TEXT,
+                    PRIMARY KEY(fingerprint, app_name, service_name)
+                );
+                INSERT INTO error_fingerprints_new
+                    (fingerprint, app_name, service_name, level, first_seen, last_seen, count, last_sample, ai_summary)
+                SELECT fingerprint, app_name, app_name, level, first_seen, last_seen, count, last_sample, ai_summary
+                FROM error_fingerprints;
+                DROP TABLE error_fingerprints;
+                ALTER TABLE error_fingerprints_new RENAME TO error_fingerprints;
+                """
+            )
+
+        if "service_name" not in self._table_columns(cur, "log_stats_buckets"):
+            cur.executescript(
+                """
+                CREATE TABLE log_stats_buckets_new (
+                    bucket_ts TEXT NOT NULL,
+                    app_name TEXT NOT NULL,
+                    service_name TEXT NOT NULL DEFAULT '',
+                    container_name TEXT NOT NULL,
+                    level TEXT NOT NULL,
+                    count INTEGER NOT NULL,
+                    PRIMARY KEY(bucket_ts, app_name, service_name, container_name, level)
+                );
+                INSERT INTO log_stats_buckets_new
+                    (bucket_ts, app_name, service_name, container_name, level, count)
+                SELECT bucket_ts, app_name, app_name, container_name, level, count
+                FROM log_stats_buckets;
+                DROP TABLE log_stats_buckets;
+                ALTER TABLE log_stats_buckets_new RENAME TO log_stats_buckets;
+                """
+            )
+
+        if "service_name" not in self._table_columns(cur, "http_endpoint_stats"):
+            cur.executescript(
+                """
+                CREATE TABLE http_endpoint_stats_new (
+                    bucket_ts TEXT NOT NULL,
+                    app_name TEXT NOT NULL,
+                    service_name TEXT NOT NULL DEFAULT '',
+                    method TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    status_class TEXT NOT NULL,
+                    count INTEGER NOT NULL,
+                    duration_sum REAL NOT NULL,
+                    duration_max REAL NOT NULL,
+                    PRIMARY KEY(bucket_ts, app_name, service_name, method, path, status_class)
+                );
+                INSERT INTO http_endpoint_stats_new
+                    (bucket_ts, app_name, service_name, method, path, status_class, count, duration_sum, duration_max)
+                SELECT bucket_ts, app_name, app_name, method, path, status_class, count, duration_sum, duration_max
+                FROM http_endpoint_stats;
+                DROP TABLE http_endpoint_stats;
+                ALTER TABLE http_endpoint_stats_new RENAME TO http_endpoint_stats;
+                """
+            )
 
     def _init_schema(self) -> None:
         with self._db_lock:
@@ -89,6 +190,7 @@ class MonitorStorage:
                     container_id TEXT PRIMARY KEY,
                     container_name TEXT NOT NULL,
                     app_name TEXT NOT NULL,
+                    service_name TEXT NOT NULL DEFAULT '',
                     last_ts_ns INTEGER NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -96,46 +198,54 @@ class MonitorStorage:
                 CREATE TABLE IF NOT EXISTS error_fingerprints (
                     fingerprint TEXT NOT NULL,
                     app_name TEXT NOT NULL,
+                    service_name TEXT NOT NULL DEFAULT '',
                     level TEXT NOT NULL,
                     first_seen TEXT NOT NULL,
                     last_seen TEXT NOT NULL,
                     count INTEGER NOT NULL,
                     last_sample TEXT NOT NULL,
                     ai_summary TEXT,
-                    PRIMARY KEY(fingerprint, app_name)
+                    PRIMARY KEY(fingerprint, app_name, service_name)
                 );
 
                 CREATE TABLE IF NOT EXISTS log_stats_buckets (
                     bucket_ts TEXT NOT NULL,
                     app_name TEXT NOT NULL,
+                    service_name TEXT NOT NULL DEFAULT '',
                     container_name TEXT NOT NULL,
                     level TEXT NOT NULL,
                     count INTEGER NOT NULL,
-                    PRIMARY KEY(bucket_ts, app_name, container_name, level)
+                    PRIMARY KEY(bucket_ts, app_name, service_name, container_name, level)
                 );
 
                 CREATE TABLE IF NOT EXISTS http_endpoint_stats (
                     bucket_ts TEXT NOT NULL,
                     app_name TEXT NOT NULL,
+                    service_name TEXT NOT NULL DEFAULT '',
                     method TEXT NOT NULL,
                     path TEXT NOT NULL,
                     status_class TEXT NOT NULL,
                     count INTEGER NOT NULL,
                     duration_sum REAL NOT NULL,
                     duration_max REAL NOT NULL,
-                    PRIMARY KEY(bucket_ts, app_name, method, path, status_class)
+                    PRIMARY KEY(bucket_ts, app_name, service_name, method, path, status_class)
                 );
 
                 CREATE TABLE IF NOT EXISTS docker_events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     ts TEXT NOT NULL,
                     app_name TEXT NOT NULL,
+                    service_name TEXT NOT NULL DEFAULT '',
                     container_name TEXT NOT NULL,
                     event_type TEXT NOT NULL,
                     exit_code TEXT,
                     details TEXT
                 );
-
+                """
+            )
+            self._migrate_add_service_name(cur)
+            cur.executescript(
+                """
                 CREATE INDEX IF NOT EXISTS idx_log_buckets_ts ON log_stats_buckets(bucket_ts);
                 CREATE INDEX IF NOT EXISTS idx_http_stats_ts ON http_endpoint_stats(bucket_ts);
                 CREATE INDEX IF NOT EXISTS idx_docker_events_ts ON docker_events(ts);
@@ -153,24 +263,44 @@ class MonitorStorage:
     # In-RAM Batch Accumulators
     # ------------------------------------------------------------------
     def update_checkpoint(
-        self, container_id: str, container_name: str, app_name: str, ts_ns: int
+        self,
+        container_id: str,
+        container_name: str,
+        app_name: str,
+        ts_ns: int,
+        service_name: str = "",
     ) -> None:
+        svc = _resolve_svc(app_name, service_name)
         with self._buf_lock:
             existing = self._checkpoints.get(container_id)
-            if existing is None or ts_ns > existing[2]:
-                self._checkpoints[container_id] = (container_name, app_name, ts_ns)
+            if existing is None or ts_ns > existing[3]:
+                self._checkpoints[container_id] = (container_name, app_name, svc, ts_ns)
 
     def record_log(
-        self, ts: datetime, app_name: str, container_name: str, level: str
+        self,
+        ts: datetime,
+        app_name: str,
+        container_name: str,
+        level: str,
+        service_name: str = "",
     ) -> None:
-        key = (_minute_bucket(ts), app_name, container_name, level)
+        svc = _resolve_svc(app_name, service_name)
+        key = (_minute_bucket(ts), app_name, svc, container_name, level)
         with self._buf_lock:
             self._log_buckets[key] = self._log_buckets.get(key, 0) + 1
 
-    def record_http(self, ts: datetime, app_name: str, metric: HttpMetric) -> None:
+    def record_http(
+        self,
+        ts: datetime,
+        app_name: str,
+        metric: HttpMetric,
+        service_name: str = "",
+    ) -> None:
+        svc = _resolve_svc(app_name, service_name)
         key = (
             _minute_bucket(ts),
             app_name,
+            svc,
             metric.method,
             metric.path,
             _status_class(metric.status),
@@ -194,12 +324,14 @@ class MonitorStorage:
         ts: datetime,
         sample: str,
         ai_summary: Optional[str] = None,
+        service_name: str = "",
     ) -> None:
         fp = _normalize_fp(fingerprint)
+        svc = _resolve_svc(app_name, service_name)
         ts_iso = (
             ts.astimezone(timezone.utc) if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
         ).strftime("%Y-%m-%dT%H:%M:%SZ")
-        key = (fp, app_name)
+        key = (fp, app_name, svc)
         with self._buf_lock:
             existing = self._error_updates.get(key)
             if existing is None:
@@ -223,20 +355,28 @@ class MonitorStorage:
                     existing["ai_summary"] = ai_summary
 
     def update_error_ai_summary(
-        self, fingerprint: str, app_name: str, ai_summary: str
+        self,
+        fingerprint: str,
+        app_name: str,
+        ai_summary: str,
+        service_name: str = "",
     ) -> None:
         if not ai_summary:
             return
         fp = _normalize_fp(fingerprint)
+        svc = _resolve_svc(app_name, service_name)
         with self._buf_lock:
-            existing = self._error_updates.get((fp, app_name))
+            existing = self._error_updates.get((fp, app_name, svc))
             if existing is not None:
                 existing["ai_summary"] = ai_summary
                 return
         with self._db_lock:
             self._conn.execute(
-                "UPDATE error_fingerprints SET ai_summary = ? WHERE fingerprint = ? AND app_name = ?",
-                (ai_summary[:1000], fp, app_name),
+                """
+                UPDATE error_fingerprints SET ai_summary = ?
+                WHERE fingerprint = ? AND app_name = ? AND service_name = ?
+                """,
+                (ai_summary[:1000], fp, app_name, svc),
             )
             self._conn.commit()
 
@@ -248,13 +388,15 @@ class MonitorStorage:
         event_type: str,
         exit_code: str = "",
         details: str = "",
+        service_name: str = "",
     ) -> None:
+        svc = _resolve_svc(app_name, service_name)
         ts_iso = (
             ts.astimezone(timezone.utc) if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
         ).strftime("%Y-%m-%dT%H:%M:%SZ")
         with self._buf_lock:
             self._docker_events.append(
-                (ts_iso, app_name, container_name, event_type, exit_code or "", details[:500])
+                (ts_iso, app_name, svc, container_name, event_type, exit_code or "", details[:500])
             )
 
     def flush(self) -> None:
@@ -285,17 +427,18 @@ class MonitorStorage:
                     self._conn.executemany(
                         """
                         INSERT INTO container_checkpoints
-                            (container_id, container_name, app_name, last_ts_ns, updated_at)
-                        VALUES (?, ?, ?, ?, ?)
+                            (container_id, container_name, app_name, service_name, last_ts_ns, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
                         ON CONFLICT(container_id) DO UPDATE SET
                             container_name = excluded.container_name,
                             app_name = excluded.app_name,
+                            service_name = excluded.service_name,
                             last_ts_ns = MAX(container_checkpoints.last_ts_ns, excluded.last_ts_ns),
                             updated_at = excluded.updated_at
                         """,
                         [
-                            (cid, cname, app, ts_ns, now_iso)
-                            for cid, (cname, app, ts_ns) in checkpoints.items()
+                            (cid, cname, app, svc, ts_ns, now_iso)
+                            for cid, (cname, app, svc, ts_ns) in checkpoints.items()
                         ],
                     )
 
@@ -303,14 +446,14 @@ class MonitorStorage:
                     self._conn.executemany(
                         """
                         INSERT INTO log_stats_buckets
-                            (bucket_ts, app_name, container_name, level, count)
-                        VALUES (?, ?, ?, ?, ?)
-                        ON CONFLICT(bucket_ts, app_name, container_name, level) DO UPDATE SET
+                            (bucket_ts, app_name, service_name, container_name, level, count)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(bucket_ts, app_name, service_name, container_name, level) DO UPDATE SET
                             count = log_stats_buckets.count + excluded.count
                         """,
                         [
-                            (b_ts, app, cname, lvl, cnt)
-                            for (b_ts, app, cname, lvl), cnt in log_buckets.items()
+                            (b_ts, app, svc, cname, lvl, cnt)
+                            for (b_ts, app, svc, cname, lvl), cnt in log_buckets.items()
                         ],
                     )
 
@@ -318,16 +461,16 @@ class MonitorStorage:
                     self._conn.executemany(
                         """
                         INSERT INTO http_endpoint_stats
-                            (bucket_ts, app_name, method, path, status_class, count, duration_sum, duration_max)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(bucket_ts, app_name, method, path, status_class) DO UPDATE SET
+                            (bucket_ts, app_name, service_name, method, path, status_class, count, duration_sum, duration_max)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(bucket_ts, app_name, service_name, method, path, status_class) DO UPDATE SET
                             count = http_endpoint_stats.count + excluded.count,
                             duration_sum = http_endpoint_stats.duration_sum + excluded.duration_sum,
                             duration_max = MAX(http_endpoint_stats.duration_max, excluded.duration_max)
                         """,
                         [
-                            (b_ts, app, method, path, sclass, int(vals[0]), vals[1], vals[2])
-                            for (b_ts, app, method, path, sclass), vals in http_buckets.items()
+                            (b_ts, app, svc, method, path, sclass, int(vals[0]), vals[1], vals[2])
+                            for (b_ts, app, svc, method, path, sclass), vals in http_buckets.items()
                         ],
                     )
 
@@ -335,9 +478,9 @@ class MonitorStorage:
                     self._conn.executemany(
                         """
                         INSERT INTO error_fingerprints
-                            (fingerprint, app_name, level, first_seen, last_seen, count, last_sample, ai_summary)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(fingerprint, app_name) DO UPDATE SET
+                            (fingerprint, app_name, service_name, level, first_seen, last_seen, count, last_sample, ai_summary)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(fingerprint, app_name, service_name) DO UPDATE SET
                             level = excluded.level,
                             first_seen = MIN(error_fingerprints.first_seen, excluded.first_seen),
                             last_seen = MAX(error_fingerprints.last_seen, excluded.last_seen),
@@ -349,6 +492,7 @@ class MonitorStorage:
                             (
                                 fp,
                                 app,
+                                svc,
                                 item["level"],
                                 item["first_seen"],
                                 item["last_seen"],
@@ -356,7 +500,7 @@ class MonitorStorage:
                                 item["sample"],
                                 item["ai_summary"],
                             )
-                            for (fp, app), item in error_updates.items()
+                            for (fp, app, svc), item in error_updates.items()
                         ],
                     )
 
@@ -364,8 +508,8 @@ class MonitorStorage:
                     self._conn.executemany(
                         """
                         INSERT INTO docker_events
-                            (ts, app_name, container_name, event_type, exit_code, details)
-                        VALUES (?, ?, ?, ?, ?, ?)
+                            (ts, app_name, service_name, container_name, event_type, exit_code, details)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
                         """,
                         docker_events,
                     )
@@ -377,7 +521,7 @@ class MonitorStorage:
         with self._buf_lock:
             buffered = self._checkpoints.get(container_id)
             if buffered is not None:
-                return buffered[2]
+                return buffered[3]
         with self._db_lock:
             row = self._conn.execute(
                 "SELECT last_ts_ns FROM container_checkpoints WHERE container_id = ?",
@@ -464,11 +608,16 @@ class MonitorStorage:
                 return cur.rowcount
 
     def get_effective_rule(
-        self, app_name: str, fingerprint: str, now_utc: Optional[datetime] = None
+        self,
+        app_name: str,
+        fingerprint: str,
+        now_utc: Optional[datetime] = None,
+        service_name: str = "",
     ) -> Optional[dict]:
         fp = _normalize_fp(fingerprint)
         if not fp:
             return None
+        svc = _resolve_svc(app_name, service_name)
         now = now_utc or datetime.now(timezone.utc)
         if now.tzinfo is None:
             now = now.replace(tzinfo=timezone.utc)
@@ -478,10 +627,14 @@ class MonitorStorage:
                 """
                 SELECT * FROM rules
                 WHERE fingerprint = ?
-                  AND ((scope = 'service' AND service_name = ?) OR scope = 'global')
-                ORDER BY CASE WHEN scope = 'service' THEN 0 ELSE 1 END
+                  AND ((scope = 'service' AND service_name IN (?, ?)) OR scope = 'global')
+                ORDER BY CASE
+                    WHEN scope = 'service' AND service_name = ? THEN 0
+                    WHEN scope = 'service' AND service_name = ? THEN 1
+                    ELSE 2
+                END
                 """,
-                (fp, app_name),
+                (fp, svc, app_name, svc, app_name),
             ).fetchall()
 
             expired_ids = []
@@ -522,8 +675,29 @@ class MonitorStorage:
             return active
 
     # ------------------------------------------------------------------
-    # Queries for Telegram Commands & Natural Language
+    # Queries for Telegram Commands, /stats & Natural Language
     # ------------------------------------------------------------------
+    @staticmethod
+    def _build_filter_clauses(
+        app_name: Optional[str],
+        service_name: Optional[str],
+        match_any: Optional[str],
+    ) -> Tuple[str, list]:
+        clauses = []
+        params: list = []
+        if app_name:
+            clauses.append("LOWER(app_name) = LOWER(?)")
+            params.append(app_name.strip())
+        if service_name:
+            clauses.append("LOWER(service_name) = LOWER(?)")
+            params.append(service_name.strip())
+        if match_any:
+            clauses.append("(LOWER(app_name) = LOWER(?) OR LOWER(service_name) = LOWER(?))")
+            cleaned = match_any.strip()
+            params.extend([cleaned, cleaned])
+        where_sql = (" AND " + " AND ".join(clauses)) if clauses else ""
+        return where_sql, params
+
     def get_status_summary(self, hours: int = 24) -> dict:
         self.flush()
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime(
@@ -543,14 +717,14 @@ class MonitorStorage:
 
             app_rows = self._conn.execute(
                 """
-                SELECT app_name,
+                SELECT app_name, service_name,
                        SUM(CASE WHEN level IN ('ERROR', 'CRITICAL') THEN count ELSE 0 END) AS errors,
                        SUM(count) AS total
                 FROM log_stats_buckets
                 WHERE bucket_ts >= ?
-                GROUP BY app_name
+                GROUP BY app_name, service_name
                 ORDER BY errors DESC, total DESC
-                LIMIT 10
+                LIMIT 15
                 """,
                 (cutoff,),
             ).fetchall()
@@ -574,63 +748,62 @@ class MonitorStorage:
             }
 
     def get_top_errors(
-        self, hours: int = 24, app_name: Optional[str] = None, limit: int = 10
+        self,
+        hours: int = 24,
+        app_name: Optional[str] = None,
+        service_name: Optional[str] = None,
+        match_any: Optional[str] = None,
+        limit: int = 10,
     ) -> List[dict]:
         self.flush()
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime(
             "%Y-%m-%dT%H:%M:%SZ"
         )
+        where_sql, filter_params = self._build_filter_clauses(
+            app_name, service_name, match_any
+        )
         with self._db_lock:
-            if app_name:
-                rows = self._conn.execute(
-                    """
-                    SELECT * FROM error_fingerprints
-                    WHERE last_seen >= ? AND LOWER(app_name) = LOWER(?)
-                    ORDER BY count DESC, last_seen DESC
-                    LIMIT ?
-                    """,
-                    (cutoff, app_name.strip(), limit),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    """
-                    SELECT * FROM error_fingerprints
-                    WHERE last_seen >= ?
-                    ORDER BY count DESC, last_seen DESC
-                    LIMIT ?
-                    """,
-                    (cutoff, limit),
-                ).fetchall()
+            rows = self._conn.execute(
+                f"""
+                SELECT * FROM error_fingerprints
+                WHERE last_seen >= ? {where_sql}
+                ORDER BY count DESC, last_seen DESC
+                LIMIT ?
+                """,
+                [cutoff, *filter_params, limit],
+            ).fetchall()
             return [dict(r) for r in rows]
 
     def get_slowest_endpoints(
-        self, hours: int = 24, app_name: Optional[str] = None, limit: int = 10
+        self,
+        hours: int = 24,
+        app_name: Optional[str] = None,
+        service_name: Optional[str] = None,
+        match_any: Optional[str] = None,
+        limit: int = 10,
     ) -> List[dict]:
         self.flush()
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime(
             "%Y-%m-%dT%H:%M:%SZ"
         )
+        where_sql, filter_params = self._build_filter_clauses(
+            app_name, service_name, match_any
+        )
         with self._db_lock:
-            params: list = [cutoff]
-            where_app = ""
-            if app_name:
-                where_app = "AND LOWER(app_name) = LOWER(?)"
-                params.append(app_name.strip())
-            params.append(limit)
             rows = self._conn.execute(
                 f"""
-                SELECT app_name, method, path,
+                SELECT app_name, service_name, method, path,
                        SUM(count) AS total_requests,
                        SUM(duration_sum) / MAX(SUM(count), 1) AS avg_seconds,
                        MAX(duration_max) AS max_seconds,
                        SUM(CASE WHEN status_class = '5xx' THEN count ELSE 0 END) AS err_5xx
                 FROM http_endpoint_stats
-                WHERE bucket_ts >= ? {where_app}
-                GROUP BY app_name, method, path
+                WHERE bucket_ts >= ? {where_sql}
+                GROUP BY app_name, service_name, method, path
                 ORDER BY avg_seconds DESC, max_seconds DESC
                 LIMIT ?
                 """,
-                params,
+                [cutoff, *filter_params, limit],
             ).fetchall()
             return [dict(r) for r in rows]
 
@@ -644,10 +817,11 @@ class MonitorStorage:
         lines.append(f"Logs por nível: {summary['levels']}")
         if summary["top_apps"]:
             apps_txt = ", ".join(
-                f"{a['app_name']}(total={a['total']}, erros={a['errors']})"
+                f"{_format_app_service(a['app_name'], a.get('service_name'))}"
+                f"(total={a['total']}, erros={a['errors']})"
                 for a in summary["top_apps"]
             )
-            lines.append(f"Apps: {apps_txt}")
+            lines.append(f"Serviços: {apps_txt}")
         if summary["docker_events"]:
             ev_txt = ", ".join(
                 f"{e['event_type']}={e['total']}" for e in summary["docker_events"]
@@ -657,15 +831,17 @@ class MonitorStorage:
             lines.append("Top erros:")
             for err in top_errors:
                 sample_line = (err["last_sample"] or "").splitlines()[0][:160]
+                label = _format_app_service(err["app_name"], err.get("service_name"))
                 lines.append(
-                    f"- [{err['level']}] {err['app_name']} {err['fingerprint']} "
+                    f"- [{err['level']}] {label} {err['fingerprint']} "
                     f"x{err['count']} (ultimo={err['last_seen']}): {sample_line}"
                 )
         if slowest:
             lines.append("Endpoints mais lentos:")
             for ep in slowest:
+                label = _format_app_service(ep["app_name"], ep.get("service_name"))
                 lines.append(
-                    f"- {ep['app_name']} {ep['method']} {ep['path']}: "
+                    f"- {label} {ep['method']} {ep['path']}: "
                     f"avg={ep['avg_seconds']:.3f}s max={ep['max_seconds']:.3f}s "
                     f"reqs={ep['total_requests']} 5xx={ep['err_5xx']}"
                 )

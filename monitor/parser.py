@@ -187,6 +187,7 @@ class ParsedLogEvent:
     app_name: str
     container_name: str
     message: str
+    service_name: str = ""
     http_metric: Optional[HttpMetric] = None
     raw_json: Optional[dict] = None
 
@@ -363,10 +364,14 @@ def _format_json_message(data: dict, fallback: str) -> str:
 
 
 def parse_log_line(
-    raw_line: str, default_app_name: str, container_name: str
+    raw_line: str,
+    default_app_name: str,
+    container_name: str,
+    service_name: Optional[str] = None,
 ) -> Tuple[ParsedLogEvent, bool]:
     ts, ts_ns, clean_line = parse_docker_timestamp(raw_line)
     stripped = clean_line.strip()
+    resolved_service = (service_name or default_app_name or container_name).strip()
 
     if stripped.startswith("{") and stripped.endswith("}"):
         try:
@@ -378,7 +383,7 @@ def parse_log_line(
             app_name = (
                 str(raw_app).strip()
                 if isinstance(raw_app, str) and raw_app.strip()
-                else default_app_name
+                else resolved_service
             )
             level = _extract_json_level(data)
             http_metric = _extract_http_metric(data)
@@ -391,6 +396,7 @@ def parse_log_line(
                     app_name=app_name,
                     container_name=container_name,
                     message=message,
+                    service_name=resolved_service,
                     http_metric=http_metric,
                     raw_json=data,
                 ),
@@ -403,9 +409,10 @@ def parse_log_line(
             ts=ts,
             ts_ns=ts_ns,
             level=level,
-            app_name=default_app_name,
+            app_name=resolved_service,
             container_name=container_name,
             message=clean_line,
+            service_name=resolved_service,
             http_metric=None,
             raw_json=None,
         ),
