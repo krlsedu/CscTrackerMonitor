@@ -335,7 +335,6 @@ class DockerWatcher:
             stderr=True,
             timestamps=True,
             since=since_sec,
-            demux=True,
         )
         buffers = {"stdout": "", "stderr": ""}
 

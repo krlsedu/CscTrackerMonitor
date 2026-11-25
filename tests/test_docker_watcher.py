@@ -1,9 +1,12 @@
 from datetime import datetime, timedelta, timezone
+import inspect
 import json
 import os
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
+
+from docker.api.container import ContainerApiMixin
 
 from monitor.ai_provider import NullAIProvider
 from monitor.alert_engine import AlertEngine
@@ -117,13 +120,11 @@ class TestDockerWatcher(unittest.TestCase):
 
         chunk_1 = (
             f"{cp_ts_str} INFO already counted\n"
-            f"{pre_boot_ts} {pre_err_json[:30]}".encode("utf-8"),
-            None,
-        )
+            f"{pre_boot_ts} {pre_err_json[:30]}"
+        ).encode("utf-8")
         chunk_2 = (
-            f"{pre_err_json[30:]}\n{post_boot_ts} {post_err_json}\n".encode("utf-8"),
-            None,
-        )
+            f"{pre_err_json[30:]}\n{post_boot_ts} {post_err_json}\n"
+        ).encode("utf-8")
 
         fake_container = MagicMock()
         fake_container.logs.return_value = [chunk_1, chunk_2]
@@ -248,7 +249,7 @@ class TestDockerWatcher(unittest.TestCase):
         )
         fake_container = MagicMock()
         fake_container.logs.return_value = [
-            (f"{post_ts} {err_line}\n".encode("utf-8"), None)
+            f"{post_ts} {err_line}\n".encode("utf-8")
         ]
 
         watcher.consume_container_stream(
@@ -286,6 +287,31 @@ class TestDockerWatcher(unittest.TestCase):
         self.assertEqual(mock_post.call_count, 0)
         self.assertEqual(mock_get.call_count, 0)
         ai_mock.triage_error.assert_not_called()
+
+    def test_container_logs_kwargs_match_docker_sdk_signature(self):
+        watcher = DockerWatcher(
+            config=self.config,
+            storage=self.storage,
+            metrics=self.metrics,
+            alert_engine=self.alert_engine,
+            docker_client=MagicMock(),
+            boot_ts=self.boot_ts,
+        )
+        fake_container = MagicMock()
+        fake_container.logs.return_value = []
+        watcher.consume_container_stream(
+            container=fake_container,
+            cid="cid-sig",
+            cname="sig-1",
+            default_app="sig",
+            since_sec=100,
+            checkpoint_ns=0,
+        )
+        fake_container.logs.assert_called_once()
+        called_kwargs = fake_container.logs.call_args.kwargs
+        self.assertNotIn("demux", called_kwargs)
+        valid_params = set(inspect.signature(ContainerApiMixin.logs).parameters.keys())
+        self.assertTrue(set(called_kwargs.keys()).issubset(valid_params))
 
 
 if __name__ == "__main__":
