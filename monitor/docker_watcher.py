@@ -5,7 +5,7 @@ import re
 import sys
 import threading
 import time
-from typing import Dict, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import docker
 
@@ -161,6 +161,7 @@ class DockerWatcher:
         self._stop_event = threading.Event()
         self._workers: Dict[str, Tuple[threading.Event, threading.Thread]] = {}
         self._container_app_map: Dict[str, str] = {}
+        self._container_meta: Dict[str, dict] = {}
         self._events_thread: Optional[threading.Thread] = None
         self._flush_thread: Optional[threading.Thread] = None
 
@@ -172,6 +173,10 @@ class DockerWatcher:
     def get_monitored_count(self) -> int:
         with self._workers_lock:
             return len(self._workers)
+
+    def get_monitored_containers_info(self) -> List[dict]:
+        with self._workers_lock:
+            return [dict(meta) for meta in self._container_meta.values()]
 
     def start(self) -> None:
         self._stop_event.clear()
@@ -196,6 +201,7 @@ class DockerWatcher:
         with self._workers_lock:
             workers = list(self._workers.items())
             self._workers.clear()
+            self._container_meta.clear()
             self.metrics.set_monitored_containers(0)
 
         for cid, (stop_ev, thread) in workers:
@@ -247,6 +253,19 @@ class DockerWatcher:
             return
 
         default_app = resolve_container_service_name(cname, labels)
+        anom_val = str(labels.get("logmonitor.anomaly", "")).strip().lower()
+        anomaly_opt_out = anom_val in {"false", "0", "no", "off"}
+        silence_val = str(labels.get("logmonitor.watch_silence", "")).strip().lower()
+        watch_silence = silence_val in {"true", "1", "yes", "on"}
+        silence_minutes = None
+        raw_silence_min = labels.get("logmonitor.silence_minutes")
+        if raw_silence_min is not None:
+            try:
+                parsed_min = int(str(raw_silence_min).strip())
+                if parsed_min > 0:
+                    silence_minutes = parsed_min
+            except (TypeError, ValueError):
+                silence_minutes = None
 
         with self._workers_lock:
             if cid in self._workers:
@@ -260,12 +279,23 @@ class DockerWatcher:
             )
             self._workers[cid] = (c_stop, t)
             self._container_app_map[cid] = default_app
+            self._container_meta[cid] = {
+                "container_id": cid,
+                "container_name": cname,
+                "service_name": default_app,
+                "app_name": default_app,
+                "attached_at": datetime.now(timezone.utc),
+                "anomaly_opt_out": anomaly_opt_out,
+                "watch_silence": watch_silence,
+                "silence_minutes": silence_minutes,
+            }
             self.metrics.set_monitored_containers(len(self._workers))
             t.start()
 
     def _detach_container(self, cid: str) -> None:
         with self._workers_lock:
             item = self._workers.pop(cid, None)
+            self._container_meta.pop(cid, None)
             self.metrics.set_monitored_containers(len(self._workers))
         if item is not None:
             stop_ev, _ = item
@@ -316,6 +346,7 @@ class DockerWatcher:
                 self._process_consolidated_event(cid, leftover)
             with self._workers_lock:
                 self._workers.pop(cid, None)
+                self._container_meta.pop(cid, None)
                 self.metrics.set_monitored_containers(len(self._workers))
 
     def consume_container_stream(
@@ -398,6 +429,8 @@ class DockerWatcher:
 
         with self._workers_lock:
             self._container_app_map[cid] = parsed.app_name
+            if cid in self._container_meta:
+                self._container_meta[cid]["app_name"] = parsed.app_name
 
         with self._multiline_lock:
             ready_events = self.multiline.feed(cid, parsed, is_json)

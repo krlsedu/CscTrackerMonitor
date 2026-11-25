@@ -391,3 +391,191 @@ class AlertEngine:
             self._dispatch_semaphore.release()
             _stderr(f"Falha ao iniciar thread de alerta ({fingerprint}): {exc}")
             return False
+
+    def format_anomaly_telegram_message(
+        self,
+        app_name: str,
+        service_name: str,
+        anomaly_type: str,
+        title: str,
+        body: str,
+        fingerprint: str,
+        ai_summary: Optional[str] = None,
+        container_name: str = "",
+    ) -> str:
+        svc = (service_name or app_name).strip()
+        safe_app = html.escape(app_name, quote=False)
+        safe_svc = html.escape(svc, quote=False)
+        safe_title = html.escape(title, quote=False)
+        safe_fp = html.escape(fingerprint, quote=False)
+
+        header_lines = [f"<b>{safe_title}</b> em <code>{safe_app}</code>"]
+        if svc and svc != app_name:
+            header_lines.append(f"🧩 Serviço: <code>{safe_svc}</code>")
+        if container_name and container_name not in {app_name, svc}:
+            header_lines.append(f"🐳 Container: <code>{html.escape(container_name, quote=False)}</code>")
+
+        header = "\n".join(header_lines)
+        footer = f"🔖 {safe_fp} | svc:{safe_svc}"
+
+        ai_section = ""
+        if ai_summary:
+            clean_ai = html.escape(
+                sanitize_sensitive_data(ai_summary.strip()), quote=False
+            )
+            clean_ai = truncate_escaped_html(clean_ai, 900)
+            ai_section = f"\n\n🤖 <b>Triagem IA:</b>\n{clean_ai}"
+
+        fixed_template = f"{header}\n\n<pre></pre>{ai_section}\n\n{footer}"
+        body_budget = TELEGRAM_MAX_LEN - len(fixed_template)
+        escaped_body = html.escape(sanitize_sensitive_data(body or ""), quote=False)
+        truncated_body = truncate_escaped_html(escaped_body, max(0, body_budget))
+
+        message = f"{header}\n\n<pre>{truncated_body}</pre>{ai_section}\n\n{footer}"
+        if len(message) > TELEGRAM_MAX_LEN:
+            overflow = len(message) - TELEGRAM_MAX_LEN
+            truncated_body = truncate_escaped_html(
+                truncated_body, max(0, len(truncated_body) - overflow)
+            )
+            message = f"{header}\n\n<pre>{truncated_body}</pre>{ai_section}\n\n{footer}"
+        return message
+
+    def _dispatch_anomaly(
+        self,
+        app_name: str,
+        service_name: str,
+        container_name: str,
+        anomaly_type: str,
+        title: str,
+        fingerprint: str,
+        level: str,
+        sanitized_body: str,
+    ) -> None:
+        key = (app_name, service_name, fingerprint)
+        with self._lock:
+            ai_summary = self._ai_summaries.get(key)
+        if ai_summary is None:
+            ai_summary = self.storage.get_error_ai_summary(
+                fingerprint, app_name, service_name=service_name
+            )
+            if ai_summary:
+                with self._lock:
+                    self._ai_summaries[key] = ai_summary
+        if ai_summary is None and self.is_ai_allowed_for_app(app_name, service_name):
+            ai_summary = self.ai_provider.analyze_anomaly(
+                app_name, service_name, anomaly_type, sanitized_body
+            )
+            if ai_summary:
+                ai_summary = sanitize_sensitive_data(ai_summary)
+                with self._lock:
+                    self._ai_summaries[key] = ai_summary
+                self.storage.update_error_ai_summary(
+                    fingerprint, app_name, ai_summary, service_name=service_name
+                )
+
+        msg = self.format_anomaly_telegram_message(
+            app_name=app_name,
+            service_name=service_name,
+            anomaly_type=anomaly_type,
+            title=title,
+            body=sanitized_body,
+            fingerprint=fingerprint,
+            ai_summary=ai_summary,
+            container_name=container_name,
+        )
+        if self._send_telegram(msg) and self.metrics is not None:
+            self.metrics.record_alert(
+                app_name, level, f"anomaly_{anomaly_type}", service=service_name
+            )
+
+    def handle_anomaly_alert(
+        self,
+        app_name: str,
+        service_name: str,
+        anomaly_type: str,
+        title: str,
+        fingerprint: str,
+        summary_text: str,
+        level: str = "WARNING",
+        container_name: str = "",
+        now_mono: Optional[float] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> bool:
+        svc = (service_name or app_name).strip()
+        ts_utc = now_utc or datetime.now(timezone.utc)
+        sanitized_body = sanitize_sensitive_data(summary_text)
+        self.storage.record_error(
+            fingerprint=fingerprint,
+            app_name=app_name,
+            level=level,
+            ts=ts_utc,
+            sample=sanitized_body,
+            service_name=svc,
+        )
+
+        if not self.telegram_enabled or not fingerprint:
+            return False
+
+        mono = time.monotonic() if now_mono is None else now_mono
+        rule = self.storage.get_effective_rule(
+            app_name, fingerprint, now_utc=ts_utc, service_name=svc
+        )
+        key = (app_name, svc, fingerprint)
+        with self._lock:
+            if rule is not None and rule["action"] in {"ignore", "snooze"}:
+                return False
+            cooldown_min = self.config.anomaly_cooldown_minutes
+            if rule is not None and rule["action"] == "threshold":
+                cooldown_min = _safe_non_negative_int(
+                    rule.get("cooldown_minutes"), cooldown_min
+                )
+            self._touch_seen(key, mono)
+            if mono < self._cooldown_until.get(key, 0.0):
+                return False
+            self._cooldown_until[key] = mono + cooldown_min * 60.0
+
+        if not self.async_dispatch:
+            self._dispatch_anomaly(
+                app_name=app_name,
+                service_name=svc,
+                container_name=container_name,
+                anomaly_type=anomaly_type,
+                title=title,
+                fingerprint=fingerprint,
+                level=level,
+                sanitized_body=sanitized_body,
+            )
+            return True
+
+        if not self._dispatch_semaphore.acquire(blocking=False):
+            _stderr(f"Fila de envio cheia; anomalia descartada ({fingerprint})")
+            return False
+
+        def _worker():
+            try:
+                self._dispatch_anomaly(
+                    app_name=app_name,
+                    service_name=svc,
+                    container_name=container_name,
+                    anomaly_type=anomaly_type,
+                    title=title,
+                    fingerprint=fingerprint,
+                    level=level,
+                    sanitized_body=sanitized_body,
+                )
+            except Exception as exc:
+                _stderr(f"Erro no worker de anomalia ({fingerprint}): {exc}")
+            finally:
+                self._dispatch_semaphore.release()
+
+        try:
+            threading.Thread(
+                target=_worker,
+                daemon=True,
+                name=f"anom-{fingerprint}",
+            ).start()
+            return True
+        except Exception as exc:
+            self._dispatch_semaphore.release()
+            _stderr(f"Falha ao iniciar thread de anomalia ({fingerprint}): {exc}")
+            return False

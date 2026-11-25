@@ -1,0 +1,430 @@
+from collections import deque
+from datetime import datetime, timedelta, timezone
+import hashlib
+import sys
+import threading
+import time
+from typing import Callable, Dict, List, Optional, Tuple
+
+from monitor.alert_engine import AlertEngine
+from monitor.config import MonitorConfig
+from monitor.metrics import MonitorMetrics
+from monitor.storage import MonitorStorage
+
+
+def _stderr(msg: str) -> None:
+    try:
+        sys.stderr.write(f"[AnomalyDetector] {msg}\n")
+    except Exception:
+        pass
+
+
+def compute_anomaly_fingerprint(
+    anomaly_type: str, app_name: str, service_name: str = ""
+) -> str:
+    svc = (service_name or app_name).strip()
+    key = f"anomalia:{anomaly_type}:{app_name}:{svc}"
+    digest = hashlib.sha256(key.encode("utf-8", errors="replace")).hexdigest()[:12]
+    return f"fp:{digest}"
+
+
+class AnomalyDetector:
+    """Periodic behavioral anomaly detector running over SQLite WAL buckets."""
+
+    def __init__(
+        self,
+        config: MonitorConfig,
+        storage: MonitorStorage,
+        alert_engine: AlertEngine,
+        metrics: Optional[MonitorMetrics] = None,
+        get_containers_info: Optional[Callable[[], List[dict]]] = None,
+        boot_ts: Optional[datetime] = None,
+    ):
+        self.config = config
+        self.storage = storage
+        self.alert_engine = alert_engine
+        self.metrics = metrics
+        self.get_containers_info = get_containers_info or (lambda: [])
+        dt_boot = boot_ts or datetime.now(timezone.utc)
+        if dt_boot.tzinfo is None:
+            dt_boot = dt_boot.replace(tzinfo=timezone.utc)
+        self.boot_ts = dt_boot.astimezone(timezone.utc)
+
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._recent_anomalies: deque = deque(maxlen=50)
+        self._metric_cooldown_until: Dict[Tuple[str, str, str], float] = {}
+
+    def get_recent_anomalies(self) -> List[dict]:
+        with self._lock:
+            return list(reversed(self._recent_anomalies))
+
+    def start(self) -> None:
+        if not self.config.anomaly_enabled or self._thread is not None:
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            daemon=True,
+            name="anomaly-detector",
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+            self._thread = None
+
+    def _run_loop(self) -> None:
+        interval = max(15, self.config.anomaly_check_interval_seconds)
+        while not self._stop_event.wait(interval):
+            try:
+                self.evaluate_once()
+            except Exception as exc:
+                _stderr(f"Erro ao avaliar anomalias: {exc}")
+
+    def _emit_anomaly(
+        self,
+        app_name: str,
+        service_name: str,
+        anomaly_type: str,
+        title: str,
+        summary_text: str,
+        level: str,
+        now_utc: datetime,
+        now_mono: float,
+        container_name: str = "",
+    ) -> Optional[dict]:
+        svc = (service_name or app_name).strip()
+        fp = compute_anomaly_fingerprint(anomaly_type, app_name, svc)
+
+        alerted = self.alert_engine.handle_anomaly_alert(
+            app_name=app_name,
+            service_name=svc,
+            anomaly_type=anomaly_type,
+            title=title,
+            fingerprint=fp,
+            summary_text=summary_text,
+            level=level,
+            container_name=container_name,
+            now_mono=now_mono,
+            now_utc=now_utc,
+        )
+
+        # Keep Prometheus/stats aligned even when Telegram is disabled
+        should_record = alerted
+        if not self.alert_engine.telegram_enabled:
+            rule = self.storage.get_effective_rule(
+                app_name, fp, now_utc=now_utc, service_name=svc
+            )
+            if rule is not None and rule["action"] in {"ignore", "snooze"}:
+                should_record = False
+            else:
+                cd_key = (app_name, svc, fp)
+                with self._lock:
+                    if now_mono >= self._metric_cooldown_until.get(cd_key, 0.0):
+                        self._metric_cooldown_until[cd_key] = (
+                            now_mono + self.config.anomaly_cooldown_minutes * 60.0
+                        )
+                        should_record = True
+
+        if not should_record:
+            return None
+
+        if self.metrics is not None:
+            self.metrics.record_anomaly(app_name, anomaly_type, service=svc)
+
+        record = {
+            "ts": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "type": anomaly_type,
+            "app_name": app_name,
+            "service_name": svc,
+            "level": level,
+            "fingerprint": fp,
+            "summary": summary_text,
+        }
+        with self._lock:
+            self._recent_anomalies.append(record)
+        return record
+
+    def evaluate_once(
+        self,
+        now_utc: Optional[datetime] = None,
+        now_mono: Optional[float] = None,
+    ) -> List[dict]:
+        if not self.config.anomaly_enabled:
+            return []
+
+        now = now_utc or datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        now = now.astimezone(timezone.utc)
+        mono = time.monotonic() if now_mono is None else now_mono
+
+        self.storage.flush()
+
+        containers = self.get_containers_info() or []
+        opt_out_keys = set()
+        for c in containers:
+            if c.get("anomaly_opt_out"):
+                for k in (c.get("service_name"), c.get("app_name"), c.get("container_name")):
+                    if k:
+                        opt_out_keys.add(str(k).strip().lower())
+
+        def _is_opted_out(app_n: str, svc_n: str) -> bool:
+            return (
+                app_n.strip().lower() in opt_out_keys
+                or svc_n.strip().lower() in opt_out_keys
+            )
+
+        oldest = self.storage.get_oldest_log_bucket_ts()
+        warmed_up = (
+            self.config.anomaly_warmup_hours == 0
+            or (
+                oldest is not None
+                and (now - oldest) >= timedelta(hours=self.config.anomaly_warmup_hours)
+            )
+        )
+
+        emitted: List[dict] = []
+        win_min = self.config.anomaly_window_minutes
+
+        # 1 & 2. Log & Error Spikes (time-of-day baseline + floor + warm-up)
+        if warmed_up:
+            baseline_mins, log_rows = self.storage.get_log_window_and_baseline(
+                now_utc=now, window_minutes=win_min, baseline_days=7
+            )
+            if baseline_mins >= max(30, win_min):
+                for row in log_rows:
+                    app = row["app_name"]
+                    svc = row["service_name"]
+                    if _is_opted_out(app, svc):
+                        continue
+
+                    rec_total = row["recent_total"]
+                    base_total = row["baseline_total"]
+                    log_limit = max(
+                        float(self.config.anomaly_log_floor),
+                        base_total * self.config.anomaly_log_factor,
+                    )
+                    if rec_total >= log_limit:
+                        summary = (
+                            f"Volume de logs em {win_min}m: atual={rec_total} logs | "
+                            f"baseline faixa horária={base_total:.1f} logs "
+                            f"(limite={log_limit:.0f})"
+                        )
+                        rec = self._emit_anomaly(
+                            app_name=app,
+                            service_name=svc,
+                            anomaly_type="log_spike",
+                            title="📈 ANOMALIA [log_spike]",
+                            summary_text=summary,
+                            level="WARNING",
+                            now_utc=now,
+                            now_mono=mono,
+                        )
+                        if rec is not None:
+                            emitted.append(rec)
+
+                    rec_err = row["recent_errors"]
+                    base_err = row["baseline_errors"]
+                    err_limit = max(
+                        float(self.config.anomaly_error_floor),
+                        base_err * self.config.anomaly_error_factor,
+                    )
+                    if rec_err >= err_limit:
+                        summary = (
+                            f"Erros (ERROR+CRITICAL) em {win_min}m: atual={rec_err} | "
+                            f"baseline faixa horária={base_err:.1f} "
+                            f"(limite={err_limit:.0f})"
+                        )
+                        rec = self._emit_anomaly(
+                            app_name=app,
+                            service_name=svc,
+                            anomaly_type="error_spike",
+                            title="🔥 ANOMALIA [error_spike]",
+                            summary_text=summary,
+                            level="ERROR",
+                            now_utc=now,
+                            now_mono=mono,
+                        )
+                        if rec is not None:
+                            emitted.append(rec)
+
+        # 3. HTTP Latency & Error Rate Degradation
+        http_rows = self.storage.get_http_window_and_baseline(
+            now_utc=now, window_minutes=win_min, baseline_days=7
+        )
+        min_reqs = self.config.anomaly_http_min_requests
+        for row in http_rows:
+            app = row["app_name"]
+            svc = row["service_name"]
+            if _is_opted_out(app, svc):
+                continue
+
+            reqs = row["recent_reqs"]
+            if reqs < min_reqs:
+                continue
+
+            ep_note = (
+                f" | pior endpoint: {row['worst_method']} {row['worst_path']} "
+                f"({row['worst_avg_sec']:.2f}s)"
+                if row.get("worst_path")
+                else ""
+            )
+
+            if warmed_up and row["hist_reqs"] >= 10:
+                lat_limit = max(
+                    self.config.anomaly_latency_floor_seconds,
+                    row["hist_avg_sec"] * self.config.anomaly_latency_factor,
+                )
+                if row["recent_avg_sec"] >= lat_limit:
+                    summary = (
+                        f"Latência HTTP média em {win_min}m: {row['recent_avg_sec']:.2f}s | "
+                        f"baseline={row['hist_avg_sec']:.2f}s (limite={lat_limit:.2f}s, "
+                        f"reqs={reqs}){ep_note}"
+                    )
+                    rec = self._emit_anomaly(
+                        app_name=app,
+                        service_name=svc,
+                        anomaly_type="http_latency",
+                        title="🐢 DEGRADAÇÃO HTTP [latência]",
+                        summary_text=summary,
+                        level="WARNING",
+                        now_utc=now,
+                        now_mono=mono,
+                    )
+                    if rec is not None:
+                        emitted.append(rec)
+
+            pct_5xx = (100.0 * row["recent_5xx"]) / reqs
+            if row["recent_5xx"] >= 3 and pct_5xx >= self.config.anomaly_http_5xx_pct:
+                summary = (
+                    f"Taxa HTTP 5xx em {win_min}m: {pct_5xx:.1f}% "
+                    f"({row['recent_5xx']}/{reqs} reqs){ep_note}"
+                )
+                rec = self._emit_anomaly(
+                    app_name=app,
+                    service_name=svc,
+                    anomaly_type="http_5xx_spike",
+                    title="🚨 DEGRADAÇÃO HTTP [5xx]",
+                    summary_text=summary,
+                    level="ERROR",
+                    now_utc=now,
+                    now_mono=mono,
+                )
+                if rec is not None:
+                    emitted.append(rec)
+
+            if warmed_up and row["hist_reqs"] >= 10:
+                pct_4xx = (100.0 * row["recent_4xx"]) / reqs
+                base_4xx_pct = (100.0 * row["hist_4xx"]) / row["hist_reqs"]
+                if (
+                    row["recent_4xx"] >= 10
+                    and pct_4xx >= self.config.anomaly_http_4xx_pct
+                    and pct_4xx >= max(self.config.anomaly_http_4xx_pct, base_4xx_pct * 3.0)
+                ):
+                    summary = (
+                        f"Taxa HTTP 4xx em {win_min}m: {pct_4xx:.1f}% "
+                        f"({row['recent_4xx']}/{reqs} reqs) | "
+                        f"baseline={base_4xx_pct:.1f}%{ep_note}"
+                    )
+                    rec = self._emit_anomaly(
+                        app_name=app,
+                        service_name=svc,
+                        anomaly_type="http_4xx_spike",
+                        title="⚠️ DEGRADAÇÃO HTTP [4xx]",
+                        summary_text=summary,
+                        level="WARNING",
+                        now_utc=now,
+                        now_mono=mono,
+                    )
+                    if rec is not None:
+                        emitted.append(rec)
+
+        # 4. Crash Loop / Restart Storm (always active, independent of warm-up)
+        restart_rows = self.storage.get_recent_restart_counts(
+            now_utc=now, window_minutes=self.config.anomaly_restart_window_minutes
+        )
+        for row in restart_rows:
+            app = row["app_name"]
+            svc = row["service_name"]
+            if _is_opted_out(app, svc):
+                continue
+            eff = row["effective_restarts"]
+            if eff >= self.config.anomaly_restart_threshold:
+                summary = (
+                    f"Container {row['container_name']} reiniciou {eff}x nos últimos "
+                    f"{self.config.anomaly_restart_window_minutes}m "
+                    f"(die={row['die_count']}, restart={row['restart_count']})"
+                )
+                rec = self._emit_anomaly(
+                    app_name=app,
+                    service_name=svc,
+                    anomaly_type="crash_loop",
+                    title="🔄 CRASH LOOP",
+                    summary_text=summary,
+                    level="CRITICAL",
+                    now_utc=now,
+                    now_mono=mono,
+                    container_name=row["container_name"],
+                )
+                if rec is not None:
+                    emitted.append(rec)
+
+        # 5. Sudden Silence / Dead-Man's Switch (explicit opt-in only)
+        silence_cfg_set = set(self.config.anomaly_silence_services)
+        for c in containers:
+            if c.get("anomaly_opt_out"):
+                continue
+            app = str(c.get("app_name") or c.get("service_name") or "").strip()
+            svc = str(c.get("service_name") or app).strip()
+            cname = str(c.get("container_name") or svc).strip()
+            if not app and not svc:
+                continue
+
+            is_opt_in = bool(c.get("watch_silence")) or (
+                svc.lower() in silence_cfg_set
+                or app.lower() in silence_cfg_set
+                or cname.lower() in silence_cfg_set
+            )
+            if not is_opt_in:
+                continue
+
+            silence_min = c.get("silence_minutes") or self.config.anomaly_silence_minutes
+            attached_at = c.get("attached_at") or self.boot_ts
+            if attached_at.tzinfo is None:
+                attached_at = attached_at.replace(tzinfo=timezone.utc)
+            ref_start = max(attached_at.astimezone(timezone.utc), self.boot_ts)
+            if (now - ref_start) < timedelta(minutes=silence_min):
+                continue
+
+            active_svcs = self.storage.get_active_services_in_window(
+                now_utc=now, window_minutes=silence_min
+            )
+            if (
+                svc.lower() not in active_svcs
+                and app.lower() not in active_svcs
+                and cname.lower() not in active_svcs
+            ):
+                summary = (
+                    f"Serviço opt-in sem nenhum log ou requisição HTTP há >= {silence_min}m "
+                    f"apesar do container {cname} estar em execução"
+                )
+                rec = self._emit_anomaly(
+                    app_name=app,
+                    service_name=svc,
+                    anomaly_type="silence",
+                    title="🔇 SILÊNCIO SÚBITO",
+                    summary_text=summary,
+                    level="WARNING",
+                    now_utc=now,
+                    now_mono=mono,
+                    container_name=cname,
+                )
+                if rec is not None:
+                    emitted.append(rec)
+
+        return emitted

@@ -52,6 +52,12 @@ class MonitorMetrics:
             ["app", "service", "level", "reason"],
             registry=self.registry,
         )
+        self.anomalies_total = Counter(
+            "monitor_anomalies_total",
+            "Total behavioral anomalies detected",
+            ["app", "service", "type"],
+            registry=self.registry,
+        )
         self.monitored_containers = Gauge(
             "monitor_monitored_containers",
             "Current number of containers actively monitored",
@@ -113,6 +119,14 @@ class MonitorMetrics:
         svc = service or app
         self.alerts_sent_total.labels(
             app=app, service=svc, level=level, reason=reason
+        ).inc()
+
+    def record_anomaly(
+        self, app: str, anomaly_type: str, service: str = ""
+    ) -> None:
+        svc = service or app
+        self.anomalies_total.labels(
+            app=app, service=svc, type=anomaly_type
         ).inc()
 
     def set_monitored_containers(self, count: int) -> None:

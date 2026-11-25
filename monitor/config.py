@@ -89,6 +89,24 @@ class MonitorConfig:
     known_threshold: int = 3
     known_window_minutes: int = 5
     known_cooldown_minutes: int = 30
+    anomaly_enabled: bool = True
+    anomaly_check_interval_seconds: int = 60
+    anomaly_window_minutes: int = 5
+    anomaly_warmup_hours: int = 24
+    anomaly_cooldown_minutes: int = 30
+    anomaly_log_factor: float = 4.0
+    anomaly_log_floor: int = 300
+    anomaly_error_factor: float = 3.0
+    anomaly_error_floor: int = 15
+    anomaly_http_min_requests: int = 10
+    anomaly_latency_factor: float = 3.0
+    anomaly_latency_floor_seconds: float = 2.0
+    anomaly_http_5xx_pct: float = 5.0
+    anomaly_http_4xx_pct: float = 25.0
+    anomaly_restart_threshold: int = 3
+    anomaly_restart_window_minutes: int = 10
+    anomaly_silence_minutes: int = 15
+    anomaly_silence_services: Tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls, env_file: Optional[str] = None) -> "MonitorConfig":
@@ -151,4 +169,40 @@ class MonitorConfig:
             known_cooldown_minutes=_get_int_env(
                 "MONITOR_KNOWN_COOLDOWN_MINUTES", 30, minimum=0
             ),
+            anomaly_enabled=_get_bool_env("ANOMALY_ENABLED", True),
+            anomaly_check_interval_seconds=_get_int_env(
+                "ANOMALY_CHECK_INTERVAL_SECONDS", 60, minimum=15
+            ),
+            anomaly_window_minutes=_get_int_env("ANOMALY_WINDOW_MINUTES", 5, minimum=1),
+            anomaly_warmup_hours=_get_int_env("ANOMALY_WARMUP_HOURS", 24, minimum=0),
+            anomaly_cooldown_minutes=_get_int_env(
+                "ANOMALY_COOLDOWN_MINUTES", 30, minimum=0
+            ),
+            anomaly_log_factor=_get_float_env("ANOMALY_LOG_FACTOR", 4.0, minimum=1.1),
+            anomaly_log_floor=_get_int_env("ANOMALY_LOG_FLOOR", 300, minimum=1),
+            anomaly_error_factor=_get_float_env("ANOMALY_ERROR_FACTOR", 3.0, minimum=1.1),
+            anomaly_error_floor=_get_int_env("ANOMALY_ERROR_FLOOR", 15, minimum=1),
+            anomaly_http_min_requests=_get_int_env(
+                "ANOMALY_HTTP_MIN_REQUESTS", 10, minimum=1
+            ),
+            anomaly_latency_factor=_get_float_env(
+                "ANOMALY_LATENCY_FACTOR", 3.0, minimum=1.1
+            ),
+            anomaly_latency_floor_seconds=_get_float_env(
+                "ANOMALY_LATENCY_FLOOR_SEC", 2.0, minimum=0.1
+            ),
+            anomaly_http_5xx_pct=_get_float_env("ANOMALY_HTTP_5XX_PCT", 5.0, minimum=0.1),
+            anomaly_http_4xx_pct=_get_float_env(
+                "ANOMALY_HTTP_4XX_PCT", 25.0, minimum=0.1
+            ),
+            anomaly_restart_threshold=_get_int_env(
+                "ANOMALY_RESTART_THRESHOLD", 3, minimum=2
+            ),
+            anomaly_restart_window_minutes=_get_int_env(
+                "ANOMALY_RESTART_WINDOW_MINUTES", 10, minimum=1
+            ),
+            anomaly_silence_minutes=_get_int_env(
+                "ANOMALY_SILENCE_MINUTES", 15, minimum=1
+            ),
+            anomaly_silence_services=_get_csv_tuple("ANOMALY_SILENCE_SERVICES"),
         )

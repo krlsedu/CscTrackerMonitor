@@ -871,3 +871,280 @@ class MonitorStorage:
                 )
         lines.append(f"Regras ativas no monitor: {len(rules)}")
         return "\n".join(lines)
+
+    # ------------------------------------------------------------------
+    # Behavioral Anomaly Queries (SQLite WAL Read-Only Aggregations)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _matching_utc_hours(now_utc: datetime) -> Tuple[str, str, str]:
+        dt = now_utc.astimezone(timezone.utc) if now_utc.tzinfo else now_utc.replace(tzinfo=timezone.utc)
+        h = dt.hour
+        return (
+            f"{(h - 1) % 24:02d}",
+            f"{h:02d}",
+            f"{(h + 1) % 24:02d}",
+        )
+
+    def get_oldest_log_bucket_ts(self) -> Optional[datetime]:
+        with self._db_lock:
+            row = self._conn.execute(
+                "SELECT MIN(bucket_ts) AS min_ts FROM log_stats_buckets"
+            ).fetchone()
+            if row is None or not row["min_ts"]:
+                return None
+            return _parse_iso_utc(row["min_ts"])
+
+    def get_log_window_and_baseline(
+        self,
+        now_utc: datetime,
+        window_minutes: int = 5,
+        baseline_days: int = 7,
+    ) -> Tuple[int, List[dict]]:
+        now_min = (
+            now_utc.astimezone(timezone.utc)
+            if now_utc.tzinfo
+            else now_utc.replace(tzinfo=timezone.utc)
+        ).replace(second=0, microsecond=0)
+        now_iso = now_min.strftime("%Y-%m-%dT%H:%M:00Z")
+        recent_cutoff = (now_min - timedelta(minutes=window_minutes)).strftime(
+            "%Y-%m-%dT%H:%M:00Z"
+        )
+        hist_start = (now_min - timedelta(days=baseline_days)).strftime(
+            "%Y-%m-%dT%H:%M:00Z"
+        )
+        h1, h2, h3 = self._matching_utc_hours(now_min)
+
+        with self._db_lock:
+            mins_row = self._conn.execute(
+                """
+                SELECT COUNT(DISTINCT bucket_ts) AS mins
+                FROM log_stats_buckets
+                WHERE bucket_ts >= ? AND bucket_ts <= ?
+                  AND substr(bucket_ts, 12, 2) IN (?, ?, ?)
+                """,
+                (hist_start, recent_cutoff, h1, h2, h3),
+            ).fetchone()
+            baseline_minutes = int(mins_row["mins"] or 0) if mins_row is not None else 0
+
+            recent_rows = self._conn.execute(
+                """
+                SELECT app_name, service_name,
+                       SUM(count) AS recent_total,
+                       SUM(CASE WHEN level IN ('ERROR', 'CRITICAL') THEN count ELSE 0 END) AS recent_errors
+                FROM log_stats_buckets
+                WHERE bucket_ts > ? AND bucket_ts <= ?
+                GROUP BY app_name, service_name
+                """,
+                (recent_cutoff, now_iso),
+            ).fetchall()
+
+            hist_rows = self._conn.execute(
+                """
+                SELECT app_name, service_name,
+                       SUM(count) AS hist_total,
+                       SUM(CASE WHEN level IN ('ERROR', 'CRITICAL') THEN count ELSE 0 END) AS hist_errors
+                FROM log_stats_buckets
+                WHERE bucket_ts >= ? AND bucket_ts <= ?
+                  AND substr(bucket_ts, 12, 2) IN (?, ?, ?)
+                GROUP BY app_name, service_name
+                """,
+                (hist_start, recent_cutoff, h1, h2, h3),
+            ).fetchall()
+
+        hist_map = {
+            (r["app_name"], r["service_name"]): (
+                int(r["hist_total"] or 0),
+                int(r["hist_errors"] or 0),
+            )
+            for r in hist_rows
+        }
+
+        results = []
+        for r in recent_rows:
+            app_name = r["app_name"]
+            svc = r["service_name"]
+            hist_total, hist_errors = hist_map.get((app_name, svc), (0, 0))
+            if baseline_minutes > 0:
+                baseline_total = (hist_total / baseline_minutes) * window_minutes
+                baseline_errors = (hist_errors / baseline_minutes) * window_minutes
+            else:
+                baseline_total = 0.0
+                baseline_errors = 0.0
+            results.append(
+                {
+                    "app_name": app_name,
+                    "service_name": svc,
+                    "recent_total": int(r["recent_total"] or 0),
+                    "recent_errors": int(r["recent_errors"] or 0),
+                    "baseline_total": baseline_total,
+                    "baseline_errors": baseline_errors,
+                }
+            )
+        return baseline_minutes, results
+
+    def get_http_window_and_baseline(
+        self,
+        now_utc: datetime,
+        window_minutes: int = 5,
+        baseline_days: int = 7,
+    ) -> List[dict]:
+        now_min = (
+            now_utc.astimezone(timezone.utc)
+            if now_utc.tzinfo
+            else now_utc.replace(tzinfo=timezone.utc)
+        ).replace(second=0, microsecond=0)
+        now_iso = now_min.strftime("%Y-%m-%dT%H:%M:00Z")
+        recent_cutoff = (now_min - timedelta(minutes=window_minutes)).strftime(
+            "%Y-%m-%dT%H:%M:00Z"
+        )
+        hist_start = (now_min - timedelta(days=baseline_days)).strftime(
+            "%Y-%m-%dT%H:%M:00Z"
+        )
+        h1, h2, h3 = self._matching_utc_hours(now_min)
+
+        with self._db_lock:
+            recent_rows = self._conn.execute(
+                """
+                SELECT app_name, service_name,
+                       SUM(count) AS recent_reqs,
+                       SUM(duration_sum) / MAX(SUM(count), 1) AS recent_avg_sec,
+                       SUM(CASE WHEN status_class = '5xx' THEN count ELSE 0 END) AS recent_5xx,
+                       SUM(CASE WHEN status_class = '4xx' THEN count ELSE 0 END) AS recent_4xx
+                FROM http_endpoint_stats
+                WHERE bucket_ts > ? AND bucket_ts <= ?
+                GROUP BY app_name, service_name
+                """,
+                (recent_cutoff, now_iso),
+            ).fetchall()
+
+            worst_rows = self._conn.execute(
+                """
+                SELECT app_name, service_name, method, path,
+                       SUM(duration_sum) / MAX(SUM(count), 1) AS ep_avg_sec
+                FROM http_endpoint_stats
+                WHERE bucket_ts > ? AND bucket_ts <= ?
+                GROUP BY app_name, service_name, method, path
+                ORDER BY ep_avg_sec DESC
+                """,
+                (recent_cutoff, now_iso),
+            ).fetchall()
+
+            hist_rows = self._conn.execute(
+                """
+                SELECT app_name, service_name,
+                       SUM(count) AS hist_reqs,
+                       SUM(duration_sum) / MAX(SUM(count), 1) AS hist_avg_sec,
+                       SUM(CASE WHEN status_class = '5xx' THEN count ELSE 0 END) AS hist_5xx,
+                       SUM(CASE WHEN status_class = '4xx' THEN count ELSE 0 END) AS hist_4xx
+                FROM http_endpoint_stats
+                WHERE bucket_ts >= ? AND bucket_ts <= ?
+                  AND substr(bucket_ts, 12, 2) IN (?, ?, ?)
+                GROUP BY app_name, service_name
+                """,
+                (hist_start, recent_cutoff, h1, h2, h3),
+            ).fetchall()
+
+        worst_map = {}
+        for w in worst_rows:
+            k = (w["app_name"], w["service_name"])
+            if k not in worst_map:
+                worst_map[k] = (
+                    w["method"],
+                    w["path"],
+                    float(w["ep_avg_sec"] or 0.0),
+                )
+
+        hist_map = {
+            (r["app_name"], r["service_name"]): r for r in hist_rows
+        }
+
+        results = []
+        for r in recent_rows:
+            k = (r["app_name"], r["service_name"])
+            hr = hist_map.get(k)
+            w_method, w_path, w_avg = worst_map.get(k, ("", "", 0.0))
+            results.append(
+                {
+                    "app_name": r["app_name"],
+                    "service_name": r["service_name"],
+                    "recent_reqs": int(r["recent_reqs"] or 0),
+                    "recent_avg_sec": float(r["recent_avg_sec"] or 0.0),
+                    "recent_5xx": int(r["recent_5xx"] or 0),
+                    "recent_4xx": int(r["recent_4xx"] or 0),
+                    "worst_method": w_method,
+                    "worst_path": w_path,
+                    "worst_avg_sec": w_avg,
+                    "hist_reqs": int(hr["hist_reqs"] or 0) if hr is not None else 0,
+                    "hist_avg_sec": float(hr["hist_avg_sec"] or 0.0) if hr is not None else 0.0,
+                    "hist_5xx": int(hr["hist_5xx"] or 0) if hr is not None else 0,
+                    "hist_4xx": int(hr["hist_4xx"] or 0) if hr is not None else 0,
+                }
+            )
+        return results
+
+    def get_recent_restart_counts(
+        self, now_utc: datetime, window_minutes: int = 10
+    ) -> List[dict]:
+        now_dt = (
+            now_utc.astimezone(timezone.utc)
+            if now_utc.tzinfo
+            else now_utc.replace(tzinfo=timezone.utc)
+        )
+        now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        cutoff = (now_dt - timedelta(minutes=window_minutes)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        with self._db_lock:
+            rows = self._conn.execute(
+                """
+                SELECT app_name, service_name, container_name,
+                       SUM(CASE WHEN event_type = 'die' THEN 1 ELSE 0 END) AS die_count,
+                       SUM(CASE WHEN event_type = 'restart' THEN 1 ELSE 0 END) AS restart_count
+                FROM docker_events
+                WHERE ts >= ? AND ts <= ?
+                  AND event_type IN ('die', 'restart')
+                GROUP BY app_name, service_name, container_name
+                """,
+                (cutoff, now_iso),
+            ).fetchall()
+
+        results = []
+        for r in rows:
+            die_cnt = int(r["die_count"] or 0)
+            res_cnt = int(r["restart_count"] or 0)
+            results.append(
+                {
+                    "app_name": r["app_name"],
+                    "service_name": r["service_name"],
+                    "container_name": r["container_name"],
+                    "die_count": die_cnt,
+                    "restart_count": res_cnt,
+                    "effective_restarts": max(die_cnt, res_cnt),
+                }
+            )
+        return results
+
+    def get_active_services_in_window(
+        self, now_utc: datetime, window_minutes: int
+    ) -> Set[str]:
+        now_min = (
+            now_utc.astimezone(timezone.utc)
+            if now_utc.tzinfo
+            else now_utc.replace(tzinfo=timezone.utc)
+        ).replace(second=0, microsecond=0)
+        cutoff = (now_min - timedelta(minutes=window_minutes)).strftime(
+            "%Y-%m-%dT%H:%M:00Z"
+        )
+        active: Set[str] = set()
+        with self._db_lock:
+            for table in ("log_stats_buckets", "http_endpoint_stats"):
+                rows = self._conn.execute(
+                    f"SELECT DISTINCT app_name, service_name FROM {table} WHERE bucket_ts >= ?",
+                    (cutoff,),
+                ).fetchall()
+                for r in rows:
+                    if r["app_name"]:
+                        active.add(str(r["app_name"]).strip().lower())
+                    if r["service_name"]:
+                        active.add(str(r["service_name"]).strip().lower())
+        return active

@@ -10,8 +10,9 @@ Serviço em Python 3.15 baseado em `csctracker-py-core` (`Starter` + Flask + Wai
 - **Checkpoint `last_stat`:** no restart, recompõe estatísticas no SQLite desde a última captura sem disparar alertas antigos nem picos no Prometheus.
 - **Bot Telegram único:**
   - Reply em qualquer alerta para criar/remover regras (`ignore`, `snooze`, `threshold`, `remove`) via IA.
-  - Comandos diretos sem IA: `/status`, `/erros [app]`, `/lentos [app]`, `/regras`, `/ajuda`.
+  - Comandos diretos sem IA: `/status`, `/erros [app]`, `/lentos [app]`, `/anomalias [app]`, `/regras`, `/ajuda`.
   - Perguntas em linguagem natural respondidas a partir do resumo do SQLite.
+- **Detecção de Anomalias Comportamentais:** spikes de volume/erros, degradação de latência/5xx/4xx (baseline por faixa horária no SQLite com warm-up de 24h), crash loops (`restart`/`die`) e silêncio súbito via opt-in (`logmonitor.watch_silence=true` ou `ANOMALY_SILENCE_SERVICES`). Opt-out por container com `logmonitor.anomaly=false`.
 
 ## Endpoints HTTP
 - `GET /metrics` — métricas no formato Prometheus (expostas nativamente pelo `Starter` via `prometheus_client.REGISTRY`, unificando métricas Flask e `monitor_*`).
@@ -41,6 +42,9 @@ Serviço em Python 3.15 baseado em `csctracker-py-core` (`Starter` + Flask + Wai
 | `AI_ENABLED` | `true` | Ativa/desativa chamadas à IA. |
 | `AI_URL` | `http://ai-processor:5000/analyze` | URL interna ou externa do gateway de IA. |
 | `TOKEN_CSCTRACKER` / `API_TOKEN` | `""` | Token Bearer enviado ao provedor de IA. |
+| `ANOMALY_ENABLED` | `true` | Ativa/desativa detector comportamental de anomalias. |
+| `ANOMALY_WARMUP_HOURS` | `24` | Histórico mínimo no SQLite para alertas relativos (spike/latência/4xx). |
+| `ANOMALY_SILENCE_SERVICES` | `""` | Serviços opt-in (CSV) monitorados para silêncio súbito (*Dead-Man's Switch*). |
 
 ## Testes Offline
 ```bash

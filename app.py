@@ -10,6 +10,7 @@ from prometheus_client import REGISTRY
 
 from monitor.ai_provider import build_ai_provider
 from monitor.alert_engine import AlertEngine
+from monitor.anomaly_detector import AnomalyDetector
 from monitor.config import MonitorConfig
 from monitor.docker_watcher import DockerWatcher
 from monitor.metrics import MonitorMetrics
@@ -33,6 +34,7 @@ _runtime = {
     "storage": None,
     "watcher": None,
     "bot": None,
+    "anomaly_detector": None,
     "stop_event": None,
 }
 
@@ -88,11 +90,13 @@ def get_stats():
                     "top_errors": [],
                     "slowest_endpoints": [],
                     "active_rules": [],
+                    "recent_anomalies": [],
                 }
             ),
             200,
         )
 
+    detector = _runtime.get("anomaly_detector")
     return (
         jsonify(
             {
@@ -115,6 +119,9 @@ def get_stats():
                     limit=limit,
                 ),
                 "active_rules": storage.list_active_rules(),
+                "recent_anomalies": (
+                    detector.get_recent_anomalies() if detector is not None else []
+                ),
             }
         ),
         200,
@@ -147,11 +154,20 @@ def start_background_services(
             alert_engine=alert_engine,
             docker_client=docker_client,
         )
+        anomaly_detector = AnomalyDetector(
+            config=cfg,
+            storage=storage,
+            alert_engine=alert_engine,
+            metrics=monitor_metrics,
+            get_containers_info=watcher.get_monitored_containers_info,
+            boot_ts=watcher.boot_ts,
+        )
         bot = TelegramBot(
             config=cfg,
             storage=storage,
             ai_provider=ai_provider,
             get_monitored_count=watcher.get_monitored_count,
+            get_recent_anomalies=anomaly_detector.get_recent_anomalies,
         )
         stop_event = threading.Event()
 
@@ -169,6 +185,10 @@ def start_background_services(
         def _shutdown_runtime():
             stop_event.set()
             try:
+                anomaly_detector.stop()
+            except Exception as exc:
+                logger.error(f"Erro ao encerrar AnomalyDetector: {exc}")
+            try:
                 watcher.stop()
             except Exception as exc:
                 logger.error(f"Erro ao encerrar DockerWatcher: {exc}")
@@ -185,10 +205,12 @@ def start_background_services(
                 _runtime["storage"] = None
                 _runtime["watcher"] = None
                 _runtime["bot"] = None
+                _runtime["anomaly_detector"] = None
                 _runtime["stop_event"] = None
 
         starter.register_shutdown_hook(_shutdown_runtime)
         watcher.start()
+        anomaly_detector.start()
         bot.start()
         threading.Thread(
             target=_flush_loop, daemon=True, name="storage-flusher"
@@ -198,6 +220,7 @@ def start_background_services(
         _runtime["storage"] = storage
         _runtime["watcher"] = watcher
         _runtime["bot"] = bot
+        _runtime["anomaly_detector"] = anomaly_detector
         _runtime["stop_event"] = stop_event
         return _runtime
 

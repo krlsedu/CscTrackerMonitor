@@ -38,6 +38,12 @@ _NL_QUERY_PROMPT = (
     "Se não houver dados suficientes no resumo, informe claramente."
 )
 
+_ANOMALY_PROMPT = (
+    "Você é um engenheiro SRE analisando uma anomalia comportamental em produção. "
+    "Responda em português (PT-BR), de forma direta e enxuta (no máximo 3 frases curtas), "
+    "indicando a causa provável do desvio em relação ao baseline e a ação recomendada."
+)
+
 
 def _stderr(msg: str) -> None:
     try:
@@ -146,6 +152,12 @@ class AIProvider(ABC):
     def answer_stats_question(self, question: str, stats_snapshot: str) -> Optional[str]:
         """Answer a natural language query using the SQLite snapshot."""
 
+    @abstractmethod
+    def analyze_anomaly(
+        self, app_name: str, service_name: str, anomaly_type: str, summary_text: str
+    ) -> Optional[str]:
+        """Return short diagnosis for a behavioral anomaly or None on failure."""
+
 
 class NullAIProvider(AIProvider):
     def triage_error(self, app_name: str, level: str, sanitized_text: str) -> Optional[str]:
@@ -155,6 +167,11 @@ class NullAIProvider(AIProvider):
         return None
 
     def answer_stats_question(self, question: str, stats_snapshot: str) -> Optional[str]:
+        return None
+
+    def analyze_anomaly(
+        self, app_name: str, service_name: str, anomaly_type: str, summary_text: str
+    ) -> Optional[str]:
         return None
 
 
@@ -234,6 +251,26 @@ class CscTrackerAIProvider(AIProvider):
         )
         if isinstance(raw, str) and raw.strip():
             return raw.strip()
+        return None
+
+    def analyze_anomaly(
+        self, app_name: str, service_name: str, anomaly_type: str, summary_text: str
+    ) -> Optional[str]:
+        svc = (service_name or app_name).strip()
+        input_text = (
+            f"App: {app_name} | Serviço: {svc} | Tipo: {anomaly_type}\n"
+            f"{summary_text[:2500]}"
+        )
+        raw = self._call_analyze(
+            prompt=_ANOMALY_PROMPT,
+            input_text=input_text,
+            return_json=False,
+            task="Análise de anomalias de logs",
+        )
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+        if isinstance(raw, dict):
+            return json.dumps(raw, ensure_ascii=False)
         return None
 
 

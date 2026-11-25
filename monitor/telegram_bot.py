@@ -41,11 +41,13 @@ class TelegramBot:
         storage: MonitorStorage,
         ai_provider: AIProvider,
         get_monitored_count: Optional[Callable[[], int]] = None,
+        get_recent_anomalies: Optional[Callable[[], list]] = None,
     ):
         self.config = config
         self.storage = storage
         self.ai_provider = ai_provider
         self.get_monitored_count = get_monitored_count or (lambda: 0)
+        self.get_recent_anomalies = get_recent_anomalies or (lambda: [])
 
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -211,6 +213,7 @@ class TelegramBot:
                 "• <code>/status</code> — resumo das últimas 24h\n"
                 "• <code>/erros [app]</code> — top erros agrupados por fingerprint\n"
                 "• <code>/lentos [app]</code> — endpoints HTTP com maior latência\n"
+                "• <code>/anomalias [app]</code> — anomalias comportamentais recentes\n"
                 "• <code>/regras</code> — regras ativas de supressão/threshold\n"
                 "• <b>Reply</b> em um alerta — cria ou remove regra via linguagem natural\n"
                 "• Pergunta livre no grupo — responde usando resumo do SQLite + IA"
@@ -304,6 +307,32 @@ class TelegramBot:
                     f"• <b>{html.escape(r['action'])}</b> "
                     f"<code>{html.escape(r['service_name'])}</code> "
                     f"<code>{html.escape(r['fingerprint'])}</code>{html.escape(detail)}"
+                )
+            return "\n".join(lines)
+
+        if cmd == "/anomalias":
+            anomalies = self.get_recent_anomalies() or []
+            if arg:
+                needle = arg.strip().lower()
+                anomalies = [
+                    a
+                    for a in anomalies
+                    if str(a.get("app_name", "")).lower() == needle
+                    or str(a.get("service_name", "")).lower() == needle
+                ]
+            if not anomalies:
+                suffix = f" para <code>{html.escape(arg)}</code>" if arg else ""
+                return f"✅ Nenhuma anomalia detectada desde o último boot{suffix}."
+            lines = ["📈 <b>Anomalias Recentes</b>"]
+            for a in anomalies[:10]:
+                app_n = str(a.get("app_name") or "")
+                svc_n = str(a.get("service_name") or "")
+                label = f"{app_n} ({svc_n})" if svc_n and svc_n != app_n else app_n
+                lines.append(
+                    f"• <b>[{html.escape(str(a.get('type', '')))}]</b> "
+                    f"<code>{html.escape(label)}</code> "
+                    f"<code>{html.escape(str(a.get('fingerprint', '')))}</code>\n"
+                    f"  <i>{html.escape(str(a.get('summary', ''))[:140])}</i>"
                 )
             return "\n".join(lines)
 
