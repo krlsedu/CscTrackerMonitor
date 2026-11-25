@@ -16,6 +16,10 @@ Serviço em Python 3.15 baseado em `csctracker-py-core` (`Starter` + Flask + Wai
 ## Endpoints HTTP
 - `GET /metrics` — métricas no formato Prometheus (expostas nativamente pelo `Starter` via `prometheus_client.REGISTRY`, unificando métricas Flask e `monitor_*`).
 - `GET /health` — status do serviço (`{"status": "UP", "monitored_containers": ...}`).
+- `GET /stats` — resumo JSON do SQLite WAL (`?hours=24&app=...&service=...&limit=10`).
+
+## Dashboard Grafana
+- Importe [grafana/dashboard_csctracker_monitor.json](grafana/dashboard_csctracker_monitor.json) no Grafana (**Dashboards ➔ New ➔ Import**) e selecione seu datasource Prometheus.
 
 ## Principais Variáveis de Ambiente
 | Variável | Padrão | Descrição |
