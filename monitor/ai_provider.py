@@ -204,7 +204,7 @@ class CscTrackerAIProvider(AIProvider):
             prompt=_TRIAGE_PROMPT,
             input_text=f"App: {app_name} | Nível: {level}\n{sanitized_text}",
             return_json=False,
-            task="log_monitor_triage",
+            task="Triagem de erros de logs",
         )
         if isinstance(raw, str) and raw.strip():
             return raw.strip()
@@ -220,7 +220,7 @@ class CscTrackerAIProvider(AIProvider):
             prompt=prompt,
             input_text=input_text,
             return_json=True,
-            task="log_monitor_rule_reply",
+            task="Interpretação de regras de alerta de logs",
         )
         return validate_rule_payload(raw)
 
@@ -230,7 +230,7 @@ class CscTrackerAIProvider(AIProvider):
             prompt=_NL_QUERY_PROMPT,
             input_text=input_text,
             return_json=False,
-            task="log_monitor_nl_query",
+            task="Chat de monitoramento de logs",
         )
         if isinstance(raw, str) and raw.strip():
             return raw.strip()
