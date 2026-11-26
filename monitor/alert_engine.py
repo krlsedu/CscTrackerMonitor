@@ -670,6 +670,8 @@ class AlertEngine:
         level: str,
         sanitized_body: str,
         host_name: str = "",
+        target_chat_id: Optional[str] = None,
+        allow_ai: bool = True,
     ) -> None:
         host = (host_name or self.config.host_name or "VPS").strip()
         key = (host, app_name, service_name, fingerprint)
@@ -682,7 +684,7 @@ class AlertEngine:
             if ai_summary:
                 with self._lock:
                     self._ai_summaries[key] = ai_summary
-        if ai_summary is None and self.is_ai_allowed_for_app(app_name, service_name):
+        if ai_summary is None and allow_ai and self.is_ai_allowed_for_app(app_name, service_name):
             ai_summary = self.ai_provider.analyze_anomaly(
                 app_name, service_name, anomaly_type, sanitized_body
             )
@@ -705,7 +707,7 @@ class AlertEngine:
             container_name=container_name,
             host_name=host,
         )
-        if self._send_telegram(msg) and self.metrics is not None:
+        if self._send_telegram(msg, chat_id=target_chat_id) and self.metrics is not None:
             self.metrics.record_alert(
                 app_name, level, f"anomaly_{anomaly_type}", service=service_name, host=host
             )
@@ -738,8 +740,19 @@ class AlertEngine:
             host_name=host,
         )
 
-        if not self.telegram_enabled or not fingerprint:
+        if (not self.telegram_enabled and not self.noise_telegram_enabled) or not fingerprint:
             return False
+
+        norm_level = (level or "WARNING").upper()
+        is_noise_route = norm_level == "WARNING" and self.noise_telegram_enabled
+        if is_noise_route:
+            target_chat_id = self.config.telegram_noise_chat_id
+            allow_ai = self.config.noise_ai_enabled
+        else:
+            if not self.telegram_enabled:
+                return False
+            target_chat_id = self.config.telegram_chat_id
+            allow_ai = True
 
         mono = time.monotonic() if now_mono is None else now_mono
         rule = self.storage.get_effective_rule(
@@ -759,8 +772,12 @@ class AlertEngine:
                 return False
             self._cooldown_until[key] = mono + cooldown_min * 60.0
 
-        if not self.async_dispatch:
-            self._dispatch_anomaly(
+        if is_noise_route and not self._consume_noise_rate_limit(mono):
+            return False
+
+        return self._submit_dispatch(
+            f"anom-{fingerprint}",
+            lambda: self._dispatch_anomaly(
                 app_name=app_name,
                 service_name=svc,
                 container_name=container_name,
@@ -770,39 +787,7 @@ class AlertEngine:
                 level=level,
                 sanitized_body=sanitized_body,
                 host_name=host,
-            )
-            return True
-
-        if not self._dispatch_semaphore.acquire(blocking=False):
-            _stderr(f"Fila de envio cheia; anomalia descartada ({fingerprint})")
-            return False
-
-        def _worker():
-            try:
-                self._dispatch_anomaly(
-                    app_name=app_name,
-                    service_name=svc,
-                    container_name=container_name,
-                    anomaly_type=anomaly_type,
-                    title=title,
-                    fingerprint=fingerprint,
-                    level=level,
-                    sanitized_body=sanitized_body,
-                    host_name=host,
-                )
-            except Exception as exc:
-                _stderr(f"Erro no worker de anomalia ({fingerprint}): {exc}")
-            finally:
-                self._dispatch_semaphore.release()
-
-        try:
-            threading.Thread(
-                target=_worker,
-                daemon=True,
-                name=f"anom-{fingerprint}",
-            ).start()
-            return True
-        except Exception as exc:
-            self._dispatch_semaphore.release()
-            _stderr(f"Falha ao iniciar thread de anomalia ({fingerprint}): {exc}")
-            return False
+                target_chat_id=target_chat_id,
+                allow_ai=allow_ai,
+            ),
+        )

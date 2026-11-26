@@ -55,6 +55,8 @@ class AnomalyDetector:
         self._thread: Optional[threading.Thread] = None
         self._recent_anomalies: deque = deque(maxlen=50)
         self._metric_cooldown_until: Dict[Tuple[str, str, str, str], float] = {}
+        self._log_spike_streaks: Dict[Tuple[str, str, str], int] = {}
+        self._log_spike_severe_streaks: Dict[Tuple[str, str, str], int] = {}
 
     def get_recent_anomalies(self) -> List[dict]:
         with self._lock:
@@ -118,7 +120,7 @@ class AnomalyDetector:
 
         # Keep Prometheus/stats aligned even when Telegram is disabled
         should_record = alerted
-        if not self.alert_engine.telegram_enabled:
+        if not self.alert_engine.telegram_enabled and not self.alert_engine.noise_telegram_enabled:
             rule = self.storage.get_effective_rule(
                 app_name, fp, now_utc=now_utc, service_name=svc, host_name=host
             )
@@ -198,12 +200,18 @@ class AnomalyDetector:
         emitted: List[dict] = []
         win_min = self.config.anomaly_window_minutes
 
-        # 1 & 2. Log & Error Spikes (time-of-day baseline + floor + warm-up)
+        # 1 & 2. Log & Error Spikes (time-of-day baseline + historical p99 + floor + warm-up)
         if warmed_up:
             baseline_mins, log_rows = self.storage.get_log_window_and_baseline(
-                now_utc=now, window_minutes=win_min, baseline_days=7
+                now_utc=now,
+                window_minutes=win_min,
+                baseline_days=self.config.anomaly_baseline_days,
             )
+            seen_log_keys = set()
             if baseline_mins >= max(30, win_min):
+                consec_req = max(1, self.config.anomaly_log_spike_consecutive)
+                esc_factor = self.config.anomaly_escalation_factor
+                peak_factor = self.config.anomaly_peak_factor
                 for row in log_rows:
                     h_name = str(row.get("host_name") or default_host)
                     app = row["app_name"]
@@ -211,16 +219,56 @@ class AnomalyDetector:
                     if _is_opted_out(h_name, app, svc):
                         continue
 
+                    s_key = (h_name, app, svc)
+                    seen_log_keys.add(s_key)
+
                     rec_total = row["recent_total"]
                     base_total = row["baseline_total"]
+                    p99_total = float(row.get("p99_total", 0.0) or 0.0)
                     log_limit = max(
                         float(self.config.anomaly_log_floor),
                         base_total * self.config.anomaly_log_factor,
+                        p99_total * peak_factor,
                     )
                     if rec_total >= log_limit:
+                        streak = self._log_spike_streaks.get(s_key, 0) + 1
+                        self._log_spike_streaks[s_key] = streak
+                    else:
+                        streak = 0
+                        self._log_spike_streaks.pop(s_key, None)
+
+                    severe_log_limit = log_limit * esc_factor
+                    if rec_total >= severe_log_limit:
+                        sev_streak = self._log_spike_severe_streaks.get(s_key, 0) + 1
+                        self._log_spike_severe_streaks[s_key] = sev_streak
+                    else:
+                        sev_streak = 0
+                        self._log_spike_severe_streaks.pop(s_key, None)
+
+                    peak_note = f", p99={p99_total:.0f}" if p99_total > 0 else ""
+                    if sev_streak >= consec_req:
                         summary = (
-                            f"Volume de logs em {win_min}m: atual={rec_total} logs | "
-                            f"baseline faixa horária={base_total:.1f} logs "
+                            f"Volume severo de logs ({sev_streak} ciclos) em {win_min}m: "
+                            f"atual={rec_total} logs | baseline faixa horária={base_total:.1f}"
+                            f"{peak_note} (limite={log_limit:.0f}, severo={severe_log_limit:.0f})"
+                        )
+                        rec = self._emit_anomaly(
+                            app_name=app,
+                            service_name=svc,
+                            anomaly_type="log_spike_severe",
+                            title="🔥 LOOP/SPIKE SEVERO [log_spike 5x]",
+                            summary_text=summary,
+                            level="ERROR",
+                            now_utc=now,
+                            now_mono=mono,
+                            host_name=h_name,
+                        )
+                        if rec is not None:
+                            emitted.append(rec)
+                    elif streak >= consec_req:
+                        summary = (
+                            f"Volume de logs em {win_min}m ({streak} ciclos): atual={rec_total} logs | "
+                            f"baseline faixa horária={base_total:.1f}{peak_note} "
                             f"(limite={log_limit:.0f})"
                         )
                         rec = self._emit_anomaly(
@@ -239,14 +287,17 @@ class AnomalyDetector:
 
                     rec_err = row["recent_errors"]
                     base_err = row["baseline_errors"]
+                    p99_err = float(row.get("p99_errors", 0.0) or 0.0)
                     err_limit = max(
                         float(self.config.anomaly_error_floor),
                         base_err * self.config.anomaly_error_factor,
+                        p99_err * peak_factor,
                     )
                     if rec_err >= err_limit:
+                        err_peak_note = f", p99={p99_err:.0f}" if p99_err > 0 else ""
                         summary = (
                             f"Erros (ERROR+CRITICAL) em {win_min}m: atual={rec_err} | "
-                            f"baseline faixa horária={base_err:.1f} "
+                            f"baseline faixa horária={base_err:.1f}{err_peak_note} "
                             f"(limite={err_limit:.0f})"
                         )
                         rec = self._emit_anomaly(
@@ -263,11 +314,20 @@ class AnomalyDetector:
                         if rec is not None:
                             emitted.append(rec)
 
+            for k in list(self._log_spike_streaks.keys()):
+                if k not in seen_log_keys:
+                    self._log_spike_streaks.pop(k, None)
+                    self._log_spike_severe_streaks.pop(k, None)
+
         # 3. HTTP Latency & Error Rate Degradation
         http_rows = self.storage.get_http_window_and_baseline(
-            now_utc=now, window_minutes=win_min, baseline_days=7
+            now_utc=now,
+            window_minutes=win_min,
+            baseline_days=self.config.anomaly_baseline_days,
         )
         min_reqs = self.config.anomaly_http_min_requests
+        esc_factor = self.config.anomaly_escalation_factor
+        peak_factor = self.config.anomaly_peak_factor
         for row in http_rows:
             h_name = str(row.get("host_name") or default_host)
             app = row["app_name"]
@@ -287,15 +347,37 @@ class AnomalyDetector:
             )
 
             if warmed_up and row["hist_reqs"] >= 10:
+                p99_lat = float(row.get("p99_avg_sec", 0.0) or 0.0)
                 lat_limit = max(
                     self.config.anomaly_latency_floor_seconds,
                     row["hist_avg_sec"] * self.config.anomaly_latency_factor,
+                    p99_lat * peak_factor,
                 )
-                if row["recent_avg_sec"] >= lat_limit:
+                lat_peak_note = f", p99={p99_lat:.2f}s" if p99_lat > 0 else ""
+                if row["recent_avg_sec"] >= lat_limit * esc_factor:
+                    summary = (
+                        f"Latência HTTP severa em {win_min}m: {row['recent_avg_sec']:.2f}s | "
+                        f"baseline={row['hist_avg_sec']:.2f}s{lat_peak_note} "
+                        f"(limite={lat_limit:.2f}s, severo={lat_limit * esc_factor:.2f}s, reqs={reqs}){ep_note}"
+                    )
+                    rec = self._emit_anomaly(
+                        app_name=app,
+                        service_name=svc,
+                        anomaly_type="http_latency_severe",
+                        title="🚨 DEGRADAÇÃO SEVERA HTTP [latência 5x]",
+                        summary_text=summary,
+                        level="ERROR",
+                        now_utc=now,
+                        now_mono=mono,
+                        host_name=h_name,
+                    )
+                    if rec is not None:
+                        emitted.append(rec)
+                elif row["recent_avg_sec"] >= lat_limit:
                     summary = (
                         f"Latência HTTP média em {win_min}m: {row['recent_avg_sec']:.2f}s | "
-                        f"baseline={row['hist_avg_sec']:.2f}s (limite={lat_limit:.2f}s, "
-                        f"reqs={reqs}){ep_note}"
+                        f"baseline={row['hist_avg_sec']:.2f}s{lat_peak_note} "
+                        f"(limite={lat_limit:.2f}s, reqs={reqs}){ep_note}"
                     )
                     rec = self._emit_anomaly(
                         app_name=app,
@@ -334,27 +416,42 @@ class AnomalyDetector:
             if warmed_up and row["hist_reqs"] >= 10:
                 pct_4xx = (100.0 * row["recent_4xx"]) / reqs
                 base_4xx_pct = (100.0 * row["hist_4xx"]) / row["hist_reqs"]
-                if (
-                    row["recent_4xx"] >= 10
-                    and pct_4xx >= self.config.anomaly_http_4xx_pct
-                    and pct_4xx >= max(self.config.anomaly_http_4xx_pct, base_4xx_pct * 3.0)
-                ):
-                    summary = (
-                        f"Taxa HTTP 4xx em {win_min}m: {pct_4xx:.1f}% "
-                        f"({row['recent_4xx']}/{reqs} reqs) | "
-                        f"baseline={base_4xx_pct:.1f}%{ep_note}"
-                    )
-                    rec = self._emit_anomaly(
-                        app_name=app,
-                        service_name=svc,
-                        anomaly_type="http_4xx_spike",
-                        title="⚠️ DEGRADAÇÃO HTTP [4xx]",
-                        summary_text=summary,
-                        level="WARNING",
-                        now_utc=now,
-                        now_mono=mono,
-                        host_name=h_name,
-                    )
+                limit_4xx = max(self.config.anomaly_http_4xx_pct, base_4xx_pct * 3.0)
+                if row["recent_4xx"] >= 10 and pct_4xx >= limit_4xx:
+                    severe_4xx_pct = min(90.0, max(limit_4xx * 2.0, 80.0))
+                    if row["recent_4xx"] >= 50 and pct_4xx >= severe_4xx_pct:
+                        summary = (
+                            f"Taxa HTTP 4xx severa em {win_min}m: {pct_4xx:.1f}% "
+                            f"({row['recent_4xx']}/{reqs} reqs) | baseline={base_4xx_pct:.1f}%{ep_note}"
+                        )
+                        rec = self._emit_anomaly(
+                            app_name=app,
+                            service_name=svc,
+                            anomaly_type="http_4xx_spike_severe",
+                            title="🚨 DEGRADAÇÃO SEVERA HTTP [4xx]",
+                            summary_text=summary,
+                            level="ERROR",
+                            now_utc=now,
+                            now_mono=mono,
+                            host_name=h_name,
+                        )
+                    else:
+                        summary = (
+                            f"Taxa HTTP 4xx em {win_min}m: {pct_4xx:.1f}% "
+                            f"({row['recent_4xx']}/{reqs} reqs) | "
+                            f"baseline={base_4xx_pct:.1f}%{ep_note}"
+                        )
+                        rec = self._emit_anomaly(
+                            app_name=app,
+                            service_name=svc,
+                            anomaly_type="http_4xx_spike",
+                            title="⚠️ DEGRADAÇÃO HTTP [4xx]",
+                            summary_text=summary,
+                            level="WARNING",
+                            now_utc=now,
+                            now_mono=mono,
+                            host_name=h_name,
+                        )
                     if rec is not None:
                         emitted.append(rec)
 
@@ -432,22 +529,56 @@ class AnomalyDetector:
                 and (h_low, app.lower()) not in active_svcs
                 and (h_low, cname.lower()) not in active_svcs
             ):
-                summary = (
-                    f"Serviço opt-in sem nenhum log ou requisição HTTP há >= {silence_min}m "
-                    f"apesar do container {cname} estar em execução"
+                severe_silence_min = max(
+                    silence_min + 1,
+                    int(round(silence_min * self.config.anomaly_escalation_factor)),
                 )
-                rec = self._emit_anomaly(
-                    app_name=app,
-                    service_name=svc,
-                    anomaly_type="silence",
-                    title="🔇 SILÊNCIO SÚBITO",
-                    summary_text=summary,
-                    level="WARNING",
-                    now_utc=now,
-                    now_mono=mono,
-                    container_name=cname,
-                    host_name=h_name,
-                )
+                is_severe_silence = False
+                if (now - ref_start) >= timedelta(minutes=severe_silence_min):
+                    severe_active = self.storage.get_active_services_in_window(
+                        now_utc=now, window_minutes=severe_silence_min
+                    )
+                    if (
+                        (h_low, svc.lower()) not in severe_active
+                        and (h_low, app.lower()) not in severe_active
+                        and (h_low, cname.lower()) not in severe_active
+                    ):
+                        is_severe_silence = True
+
+                if is_severe_silence:
+                    summary = (
+                        f"Silêncio prolongado (>= {severe_silence_min}m / 5x) sem nenhum log ou HTTP "
+                        f"apesar do container {cname} estar em execução"
+                    )
+                    rec = self._emit_anomaly(
+                        app_name=app,
+                        service_name=svc,
+                        anomaly_type="silence_severe",
+                        title="🚨 SILÊNCIO PROLONGADO [5x]",
+                        summary_text=summary,
+                        level="ERROR",
+                        now_utc=now,
+                        now_mono=mono,
+                        container_name=cname,
+                        host_name=h_name,
+                    )
+                else:
+                    summary = (
+                        f"Serviço opt-in sem nenhum log ou requisição HTTP há >= {silence_min}m "
+                        f"apesar do container {cname} estar em execução"
+                    )
+                    rec = self._emit_anomaly(
+                        app_name=app,
+                        service_name=svc,
+                        anomaly_type="silence",
+                        title="🔇 SILÊNCIO SÚBITO",
+                        summary_text=summary,
+                        level="WARNING",
+                        now_utc=now,
+                        now_mono=mono,
+                        container_name=cname,
+                        host_name=h_name,
+                    )
                 if rec is not None:
                     emitted.append(rec)
 

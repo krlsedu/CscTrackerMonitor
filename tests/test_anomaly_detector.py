@@ -125,8 +125,9 @@ class TestAnomalyDetector(unittest.TestCase):
 
         ai_mock = MagicMock()
         ai_mock.analyze_anomaly.return_value = "Possível loop de retry e gargalo no downstream."
-        engine = AlertEngine(self.config, self.storage, ai_mock, metrics=self.metrics, async_dispatch=False)
-        detector = AnomalyDetector(self.config, self.storage, engine, metrics=self.metrics, boot_ts=now - timedelta(hours=30))
+        cfg_single_cycle = MonitorConfig(**{**self.config.__dict__, "anomaly_log_spike_consecutive": 1})
+        engine = AlertEngine(cfg_single_cycle, self.storage, ai_mock, metrics=self.metrics, async_dispatch=False)
+        detector = AnomalyDetector(cfg_single_cycle, self.storage, engine, metrics=self.metrics, boot_ts=now - timedelta(hours=30))
 
         with patch("monitor.alert_engine.requests.post") as mock_post:
             mock_post.return_value = MagicMock(status_code=200)
@@ -151,8 +152,8 @@ class TestAnomalyDetector(unittest.TestCase):
 
             # After restart & past cooldown, AI summary is reused from SQLite cache
             self.storage.flush()
-            restarted_engine = AlertEngine(self.config, self.storage, ai_mock, metrics=self.metrics, async_dispatch=False)
-            restarted_detector = AnomalyDetector(self.config, self.storage, restarted_engine, metrics=self.metrics, boot_ts=now - timedelta(hours=30))
+            restarted_engine = AlertEngine(cfg_single_cycle, self.storage, ai_mock, metrics=self.metrics, async_dispatch=False)
+            restarted_detector = AnomalyDetector(cfg_single_cycle, self.storage, restarted_engine, metrics=self.metrics, boot_ts=now - timedelta(hours=30))
             found2 = restarted_detector.evaluate_once(now_utc=now, now_mono=5000.0)
             self.assertEqual(len(found2), 5)
             self.assertEqual(ai_mock.analyze_anomaly.call_count, 5)
@@ -270,6 +271,124 @@ class TestAnomalyDetector(unittest.TestCase):
             payload = mock_post.call_args.kwargs["json"]
             self.assertEqual(payload["task"], "Análise de anomalias de logs")
             self.assertFalse(payload["return_json"])
+
+    def test_dynamic_p99_floor_prevents_burst_false_positives_and_catches_real_loop(self):
+        now = datetime(2026, 11, 26, 12, 0, 0, tzinfo=timezone.utc)
+        app, svc = "CscTrackerInvest", "invest"
+        # Matching-hour quiet baseline (10 logs/min -> avg 50/5m) PLUS one legitimate 500-log consultation 3 days ago
+        self._seed_matching_hour_baseline(now, app, svc, logs_per_min=10, http_reqs_per_min=2)
+        burst_ts = now - timedelta(days=3, hours=6)
+        for _ in range(500):
+            self.storage.record_log(burst_ts, app, "invest-1", "INFO", service_name=svc)
+
+        # Recent legitimate 600-log consultation is below 500 * 1.5 = 750 -> NO log_spike!
+        for _ in range(600):
+            self.storage.record_log(now - timedelta(minutes=1), app, "invest-1", "INFO", service_name=svc)
+
+        cfg = MonitorConfig(
+            **{
+                **self.config.__dict__,
+                "anomaly_log_spike_consecutive": 1,
+                "anomaly_peak_factor": 1.5,
+            }
+        )
+        engine = AlertEngine(cfg, self.storage, NullAIProvider(), metrics=self.metrics, async_dispatch=False)
+        detector = AnomalyDetector(cfg, self.storage, engine, metrics=self.metrics, boot_ts=now - timedelta(days=5))
+
+        with patch("monitor.alert_engine.requests.post") as mock_post:
+            mock_post.return_value = MagicMock(status_code=200)
+            found_ok = detector.evaluate_once(now_utc=now, now_mono=100.0)
+            self.assertEqual(found_ok, [])
+
+            # Now simulate an infinite INFO loop adding +400 logs in the same 5m window (total 1000 > 750)
+            for _ in range(400):
+                self.storage.record_log(now - timedelta(minutes=1), app, "invest-1", "INFO", service_name=svc)
+            found_loop = detector.evaluate_once(now_utc=now, now_mono=200.0)
+            self.assertEqual([a["type"] for a in found_loop], ["log_spike"])
+
+    def test_log_spike_requires_consecutive_windows_and_resets_on_recovery(self):
+        now = datetime(2026, 11, 26, 12, 0, 0, tzinfo=timezone.utc)
+        app, svc = "WorkerApp", "worker"
+        self._seed_matching_hour_baseline(now, app, svc, logs_per_min=5, http_reqs_per_min=2)
+
+        cfg = MonitorConfig(**{**self.config.__dict__, "anomaly_log_spike_consecutive": 2})
+        engine = AlertEngine(cfg, self.storage, NullAIProvider(), metrics=self.metrics, async_dispatch=False)
+        detector = AnomalyDetector(cfg, self.storage, engine, metrics=self.metrics, boot_ts=now - timedelta(days=2))
+
+        with patch("monitor.alert_engine.requests.post") as mock_post:
+            mock_post.return_value = MagicMock(status_code=200)
+            # Cycle 1 above threshold -> suppressed (only 1 window)
+            for _ in range(400):
+                self.storage.record_log(now - timedelta(minutes=1), app, "w-1", "INFO", service_name=svc)
+            self.assertEqual(detector.evaluate_once(now_utc=now, now_mono=10.0), [])
+
+            # Cycle 2 returns to normal (10 logs in new 5m window) -> resets streak!
+            t2 = now + timedelta(minutes=5)
+            for _ in range(10):
+                self.storage.record_log(t2 - timedelta(minutes=1), app, "w-1", "INFO", service_name=svc)
+            self.assertEqual(detector.evaluate_once(now_utc=t2, now_mono=70.0), [])
+
+            # Cycle 3 spikes again (only streak=1) -> still suppressed
+            t3 = now + timedelta(minutes=10)
+            for _ in range(400):
+                self.storage.record_log(t3 - timedelta(minutes=1), app, "w-1", "INFO", service_name=svc)
+            self.assertEqual(detector.evaluate_once(now_utc=t3, now_mono=130.0), [])
+
+            # Cycle 4 stays spiked (streak=2) -> triggers log_spike
+            t4 = now + timedelta(minutes=15)
+            for _ in range(400):
+                self.storage.record_log(t4 - timedelta(minutes=1), app, "w-1", "INFO", service_name=svc)
+            found = detector.evaluate_once(now_utc=t4, now_mono=190.0)
+            self.assertEqual([a["type"] for a in found], ["log_spike"])
+
+    def test_warning_anomalies_route_to_noise_group_and_escalate_5x_to_main(self):
+        now = datetime(2026, 11, 26, 12, 0, 0, tzinfo=timezone.utc)
+        app, svc = "OrderApp", "orders"
+        self._seed_matching_hour_baseline(now, app, svc, logs_per_min=5, http_reqs_per_min=2)
+
+        cfg = MonitorConfig(
+            **{
+                **self.config.__dict__,
+                "telegram_noise_chat_id": "-100888",
+                "noise_ai_enabled": True,
+                "anomaly_log_spike_consecutive": 2,
+                "anomaly_escalation_factor": 5.0,
+            }
+        )
+        ai_mock = MagicMock()
+        ai_mock.analyze_anomaly.return_value = "Sobrecarga detectada."
+        engine = AlertEngine(cfg, self.storage, ai_mock, metrics=self.metrics, async_dispatch=False)
+        detector = AnomalyDetector(cfg, self.storage, engine, metrics=self.metrics, boot_ts=now - timedelta(days=2))
+
+        with patch("monitor.alert_engine.requests.post") as mock_post:
+            mock_post.return_value = MagicMock(status_code=200)
+            # Sustained 2 cycles at 400 logs (>300 limit, <1500 5x) -> WARNING goes to noise chat
+            for cycle_min in (0, 5):
+                t_c = now + timedelta(minutes=cycle_min)
+                for _ in range(400):
+                    self.storage.record_log(t_c - timedelta(minutes=1), app, "orders-1", "INFO", service_name=svc)
+                res = detector.evaluate_once(now_utc=t_c, now_mono=10.0 + cycle_min * 10.0)
+
+            self.assertEqual([a["type"] for a in res], ["log_spike"])
+            self.assertEqual(res[0]["level"], "WARNING")
+            self.assertEqual(mock_post.call_count, 1)
+            self.assertEqual(mock_post.call_args.kwargs["json"]["chat_id"], "-100888")
+
+            # Sustained 2 cycles at >= 1500 logs (5x limit=300) -> escalates immediately to MAIN chat as ERROR,
+            # bypassing the active 30m WARNING cooldown!
+            t_s1 = now + timedelta(minutes=10)
+            t_s2 = now + timedelta(minutes=15)
+            for t_c in (t_s1, t_s2):
+                for _ in range(1600):
+                    self.storage.record_log(t_c - timedelta(minutes=1), app, "orders-1", "INFO", service_name=svc)
+            detector.evaluate_once(now_utc=t_s1, now_mono=120.0)
+            res_sev = detector.evaluate_once(now_utc=t_s2, now_mono=180.0)
+
+            self.assertEqual([a["type"] for a in res_sev], ["log_spike_severe"])
+            self.assertEqual(res_sev[0]["level"], "ERROR")
+            self.assertEqual(mock_post.call_count, 2)
+            self.assertEqual(mock_post.call_args.kwargs["json"]["chat_id"], "-100999")
+            self.assertIn("LOOP/SPIKE SEVERO", mock_post.call_args.kwargs["json"]["text"])
 
 
 if __name__ == "__main__":

@@ -150,6 +150,10 @@ class MonitorConfig:
     anomaly_restart_window_minutes: int = 10
     anomaly_silence_minutes: int = 15
     anomaly_silence_services: Tuple[str, ...] = ()
+    anomaly_baseline_days: int = 14
+    anomaly_peak_factor: float = 1.5
+    anomaly_log_spike_consecutive: int = 2
+    anomaly_escalation_factor: float = 5.0
 
     def __post_init__(self) -> None:
         self.error_threshold = (
@@ -177,6 +181,10 @@ class MonitorConfig:
         self.service_rate_window_minutes = max(1, int(self.service_rate_window_minutes))
         self.global_rate_limit = max(0, int(self.global_rate_limit))
         self.global_rate_window_minutes = max(1, int(self.global_rate_window_minutes))
+        self.anomaly_baseline_days = max(1, int(self.anomaly_baseline_days))
+        self.anomaly_peak_factor = max(1.0, float(self.anomaly_peak_factor))
+        self.anomaly_log_spike_consecutive = max(1, int(self.anomaly_log_spike_consecutive))
+        self.anomaly_escalation_factor = max(1.5, float(self.anomaly_escalation_factor))
 
     @classmethod
     def from_env(cls, env_file: Optional[str] = None) -> "MonitorConfig":
@@ -322,6 +330,18 @@ class MonitorConfig:
                 "ANOMALY_SILENCE_MINUTES", 15, minimum=1
             ),
             anomaly_silence_services=_get_csv_tuple("ANOMALY_SILENCE_SERVICES"),
+            anomaly_baseline_days=_get_int_env(
+                "ANOMALY_BASELINE_DAYS", 14, minimum=1
+            ),
+            anomaly_peak_factor=_get_float_env(
+                "ANOMALY_PEAK_FACTOR", 1.5, minimum=1.0
+            ),
+            anomaly_log_spike_consecutive=_get_int_env(
+                "ANOMALY_LOG_SPIKE_CONSECUTIVE", 2, minimum=1
+            ),
+            anomaly_escalation_factor=_get_float_env(
+                "ANOMALY_ESCALATION_FACTOR", 5.0, minimum=1.5
+            ),
         )
 
     def get_docker_hosts(self) -> List[Tuple[str, str, bool]]:

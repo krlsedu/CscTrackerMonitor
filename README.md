@@ -62,6 +62,10 @@ Serviço em Python 3.15 baseado em `csctracker-py-core` (`Starter` + Flask + Wai
 | `TOKEN_CSCTRACKER` / `API_TOKEN` | `""` | Token Bearer enviado ao provedor de IA. |
 | `ANOMALY_ENABLED` | `true` | Ativa/desativa detector comportamental de anomalias. |
 | `ANOMALY_WARMUP_HOURS` | `24` | Histórico mínimo no SQLite para alertas relativos (spike/latência/4xx). |
+| `ANOMALY_BASELINE_DAYS` | `14` | Dias de histórico usados para cálculo do `p99` por `(host, serviço)`. |
+| `ANOMALY_PEAK_FACTOR` | `1.5` | Multiplicador aplicado sobre o `p99` histórico de 5m (`log_spike`, `error_spike`, `http_latency`). |
+| `ANOMALY_LOG_SPIKE_CONSECUTIVE` | `2` | Janelas consecutivas acima do limite exigidas para disparar `log_spike`. |
+| `ANOMALY_ESCALATION_FACTOR` | `5.0` | Fator de ruptura para promover anomalias `WARNING` do grupo silenciado ao grupo principal (`ERROR`). |
 | `ANOMALY_SILENCE_SERVICES` | `""` | Serviços opt-in (CSV) monitorados para silêncio súbito (*Dead-Man's Switch*). |
 
 ## Testes Offline

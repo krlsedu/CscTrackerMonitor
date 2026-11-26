@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import math
 import os
 import sqlite3
 import threading
@@ -44,6 +45,14 @@ def _normalize_fp(fp: str) -> str:
 
 def _resolve_svc(app_name: str, service_name: Optional[str]) -> str:
     return (service_name or app_name or "").strip()
+
+
+def _percentile(values: List[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, math.ceil(pct * len(ordered)) - 1))
+    return float(ordered[idx])
 
 
 def _format_app_service(app_name: str, service_name: Optional[str]) -> str:
@@ -1458,7 +1467,7 @@ class MonitorStorage:
         self,
         now_utc: datetime,
         window_minutes: int = 5,
-        baseline_days: int = 7,
+        baseline_days: int = 14,
     ) -> Tuple[int, List[dict]]:
         now_min = (
             now_utc.astimezone(timezone.utc)
@@ -1472,7 +1481,12 @@ class MonitorStorage:
         hist_start = (now_min - timedelta(days=baseline_days)).strftime(
             "%Y-%m-%dT%H:%M:00Z"
         )
+        hist_end = min(
+            recent_cutoff,
+            (now_min - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:00Z"),
+        )
         h1, h2, h3 = self._matching_utc_hours(now_min)
+        win_sec = max(60, int(window_minutes) * 60)
 
         with self._db_lock:
             mins_row = self._conn.execute(
@@ -1482,7 +1496,7 @@ class MonitorStorage:
                 WHERE bucket_ts >= ? AND bucket_ts <= ?
                   AND substr(bucket_ts, 12, 2) IN (?, ?, ?)
                 """,
-                (hist_start, recent_cutoff, h1, h2, h3),
+                (hist_start, hist_end, h1, h2, h3),
             ).fetchone()
             baseline_minutes = int(mins_row["mins"] or 0) if mins_row is not None else 0
 
@@ -1508,7 +1522,20 @@ class MonitorStorage:
                   AND substr(bucket_ts, 12, 2) IN (?, ?, ?)
                 GROUP BY host_name, app_name, service_name
                 """,
-                (hist_start, recent_cutoff, h1, h2, h3),
+                (hist_start, hist_end, h1, h2, h3),
+            ).fetchall()
+
+            win_rows = self._conn.execute(
+                """
+                SELECT host_name, app_name, service_name,
+                       CAST(strftime('%s', bucket_ts) AS INTEGER) / ? AS win_bucket,
+                       SUM(count) AS win_total,
+                       SUM(CASE WHEN level IN ('ERROR', 'CRITICAL') THEN count ELSE 0 END) AS win_errors
+                FROM log_stats_buckets
+                WHERE bucket_ts >= ? AND bucket_ts <= ?
+                GROUP BY host_name, app_name, service_name, win_bucket
+                """,
+                (win_sec, hist_start, hist_end),
             ).fetchall()
 
         hist_map = {
@@ -1519,12 +1546,22 @@ class MonitorStorage:
             for r in hist_rows
         }
 
+        win_totals_map: Dict[Tuple[str, str, str], List[float]] = {}
+        win_errors_map: Dict[Tuple[str, str, str], List[float]] = {}
+        for wr in win_rows:
+            wk = (wr["host_name"], wr["app_name"], wr["service_name"])
+            win_totals_map.setdefault(wk, []).append(float(wr["win_total"] or 0))
+            err_v = float(wr["win_errors"] or 0)
+            if err_v > 0:
+                win_errors_map.setdefault(wk, []).append(err_v)
+
         results = []
         for r in recent_rows:
             h_name = r["host_name"]
             app_name = r["app_name"]
             svc = r["service_name"]
-            hist_total, hist_errors = hist_map.get((h_name, app_name, svc), (0, 0))
+            wk = (h_name, app_name, svc)
+            hist_total, hist_errors = hist_map.get(wk, (0, 0))
             if baseline_minutes > 0:
                 baseline_total = (hist_total / baseline_minutes) * window_minutes
                 baseline_errors = (hist_errors / baseline_minutes) * window_minutes
@@ -1540,6 +1577,8 @@ class MonitorStorage:
                     "recent_errors": int(r["recent_errors"] or 0),
                     "baseline_total": baseline_total,
                     "baseline_errors": baseline_errors,
+                    "p99_total": _percentile(win_totals_map.get(wk, []), 0.99),
+                    "p99_errors": _percentile(win_errors_map.get(wk, []), 0.99),
                 }
             )
         return baseline_minutes, results
@@ -1548,7 +1587,7 @@ class MonitorStorage:
         self,
         now_utc: datetime,
         window_minutes: int = 5,
-        baseline_days: int = 7,
+        baseline_days: int = 14,
     ) -> List[dict]:
         now_min = (
             now_utc.astimezone(timezone.utc)
@@ -1562,7 +1601,12 @@ class MonitorStorage:
         hist_start = (now_min - timedelta(days=baseline_days)).strftime(
             "%Y-%m-%dT%H:%M:00Z"
         )
+        hist_end = min(
+            recent_cutoff,
+            (now_min - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:00Z"),
+        )
         h1, h2, h3 = self._matching_utc_hours(now_min)
+        win_sec = max(60, int(window_minutes) * 60)
 
         with self._db_lock:
             recent_rows = self._conn.execute(
@@ -1603,7 +1647,20 @@ class MonitorStorage:
                   AND substr(bucket_ts, 12, 2) IN (?, ?, ?)
                 GROUP BY host_name, app_name, service_name
                 """,
-                (hist_start, recent_cutoff, h1, h2, h3),
+                (hist_start, hist_end, h1, h2, h3),
+            ).fetchall()
+
+            http_win_rows = self._conn.execute(
+                """
+                SELECT host_name, app_name, service_name,
+                       CAST(strftime('%s', bucket_ts) AS INTEGER) / ? AS win_bucket,
+                       SUM(duration_sum) / MAX(SUM(count), 1) AS win_avg_sec
+                FROM http_endpoint_stats
+                WHERE bucket_ts >= ? AND bucket_ts <= ?
+                GROUP BY host_name, app_name, service_name, win_bucket
+                HAVING SUM(count) >= 3
+                """,
+                (win_sec, hist_start, hist_end),
             ).fetchall()
 
         worst_map = {}
@@ -1619,6 +1676,10 @@ class MonitorStorage:
         hist_map = {
             (r["host_name"], r["app_name"], r["service_name"]): r for r in hist_rows
         }
+        http_p99_map: Dict[Tuple[str, str, str], List[float]] = {}
+        for hw in http_win_rows:
+            wk = (hw["host_name"], hw["app_name"], hw["service_name"])
+            http_p99_map.setdefault(wk, []).append(float(hw["win_avg_sec"] or 0.0))
 
         results = []
         for r in recent_rows:
@@ -1641,6 +1702,7 @@ class MonitorStorage:
                     "hist_avg_sec": float(hr["hist_avg_sec"] or 0.0) if hr is not None else 0.0,
                     "hist_5xx": int(hr["hist_5xx"] or 0) if hr is not None else 0,
                     "hist_4xx": int(hr["hist_4xx"] or 0) if hr is not None else 0,
+                    "p99_avg_sec": _percentile(http_p99_map.get(k, []), 0.99),
                 }
             )
         return results
