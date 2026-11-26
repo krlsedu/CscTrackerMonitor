@@ -1,4 +1,5 @@
 import html
+import math
 import re
 import sys
 import threading
@@ -65,7 +66,10 @@ class TelegramBot:
 
     @property
     def enabled(self) -> bool:
-        return bool(self.config.telegram_token and self.config.telegram_chat_id)
+        return bool(
+            self.config.telegram_token
+            and (self.config.telegram_chat_id or self.config.telegram_noise_chat_id)
+        )
 
     def start(self) -> None:
         if not self.enabled or self._thread is not None:
@@ -86,7 +90,13 @@ class TelegramBot:
 
     def _is_authorized(self, message: dict) -> bool:
         chat = message.get("chat") or {}
-        if str(chat.get("id", "")) != str(self.config.telegram_chat_id):
+        chat_id = str(chat.get("id", "")).strip()
+        allowed_chats = {
+            c.strip()
+            for c in (self.config.telegram_chat_id, self.config.telegram_noise_chat_id)
+            if c and c.strip()
+        }
+        if not chat_id or chat_id not in allowed_chats:
             return False
         if self.config.telegram_allowed_user_ids:
             sender = message.get("from") or {}
@@ -181,6 +191,7 @@ class TelegramBot:
 
         action = parsed["action"]
         scope = parsed["scope"]
+        target_fp = "*" if parsed.get("apply_to_all_errors") else fingerprint
         if scope == "host_service" and not host_name:
             scope = "service"
 
@@ -202,22 +213,22 @@ class TelegramBot:
 
         if action == "remove":
             deleted = self.storage.delete_rule(
-                scope, target_svc, fingerprint, host_name=target_host
+                scope, target_svc, target_fp, host_name=target_host
             )
             if deleted:
                 return (
-                    f"✅ Regra removida para <code>{html.escape(fingerprint)}</code> "
+                    f"✅ Regra removida para <code>{html.escape(target_fp)}</code> "
                     f"({html.escape(scope_label)})."
                 )
             return (
-                f"ℹ️ Nenhuma regra ativa encontrada para <code>{html.escape(fingerprint)}</code> "
+                f"ℹ️ Nenhuma regra ativa encontrada para <code>{html.escape(target_fp)}</code> "
                 f"({html.escape(scope_label)})."
             )
 
         self.storage.upsert_rule(
             scope=scope,
             service_name=target_svc,
-            fingerprint=fingerprint,
+            fingerprint=target_fp,
             action=action,
             threshold=parsed.get("threshold"),
             window_minutes=parsed.get("window_minutes"),
@@ -236,7 +247,118 @@ class TelegramBot:
         return (
             f"✅ Regra <b>{html.escape(action)}</b> aplicada em "
             f"<code>{html.escape(scope_label)}</code> para "
-            f"<code>{html.escape(fingerprint)}</code>{html.escape(extra)}."
+            f"<code>{html.escape(target_fp)}</code>{html.escape(extra)}."
+        )
+
+    def _handle_threshold_command(self, arg: Optional[str]) -> str:
+        if not arg:
+            eff_global = self.storage.get_effective_rule("global", "*")
+            err_th = (
+                int(eff_global["threshold"])
+                if eff_global and eff_global.get("action") == "threshold" and eff_global.get("threshold")
+                else self.config.error_threshold
+            )
+            err_win = (
+                int(eff_global["window_minutes"])
+                if eff_global and eff_global.get("action") == "threshold" and eff_global.get("window_minutes")
+                else self.config.error_window_minutes
+            )
+            err_cd = (
+                int(eff_global["cooldown_minutes"])
+                if eff_global and eff_global.get("action") == "threshold" and eff_global.get("cooldown_minutes") is not None
+                else self.config.error_cooldown_minutes
+            )
+            crit_th = max(1, math.ceil(err_th * self.config.critical_threshold_ratio))
+            lines = [
+                "🎚️ <b>Thresholds Atuais</b>",
+                f"• <b>Global ERROR:</b> {err_th}x em {err_win}m (cooldown {err_cd}m)",
+                f"• <b>CRITICAL ({int(self.config.critical_threshold_ratio * 100)}%):</b> {crit_th}x em {err_win}m (cooldown {self.config.critical_cooldown_minutes}m)",
+                f"• <b>Anti-tempestade:</b> serviço={self.config.service_rate_limit}/{self.config.service_rate_window_minutes}m | global={self.config.global_rate_limit}/{self.config.global_rate_window_minutes}m",
+            ]
+            th_rules = [
+                r for r in self.storage.list_active_rules() if r.get("action") == "threshold"
+            ]
+            if th_rules:
+                lines.append("\n<b>Overrides ativos:</b>")
+                for r in th_rules[:10]:
+                    fp_lbl = "[todos os erros]" if r["fingerprint"] == "*" else r["fingerprint"]
+                    lines.append(
+                        f"• <code>{html.escape(r['service_name'])}</code> "
+                        f"<code>{html.escape(fp_lbl)}</code>: "
+                        f"{r['threshold']}x/{r['window_minutes']}m (cd {r['cooldown_minutes']}m)"
+                    )
+            lines.append(
+                "\nUso: <code>/threshold [global|&lt;serviço&gt; [fp:...]] &lt;qtd&gt; &lt;janela_min&gt; [cooldown_min]</code>"
+                "\nReset: <code>/threshold reset global|&lt;serviço&gt; [fp:...]</code>"
+            )
+            return "\n".join(lines)
+
+        tokens = arg.split()
+        if tokens[0].lower() == "reset":
+            if len(tokens) < 2:
+                return "Uso: <code>/threshold reset global|&lt;serviço&gt; [fp:...]</code>"
+            target = tokens[1]
+            fp_arg = tokens[2] if len(tokens) >= 3 else "*"
+            if target.lower() == "global":
+                deleted = self.storage.delete_rule("global", "global", fp_arg)
+                label = "global"
+            else:
+                deleted = self.storage.delete_rule("service", target, fp_arg)
+                label = target
+            if deleted:
+                return f"✅ Threshold removido para <code>{html.escape(label)}</code> (<code>{html.escape(fp_arg)}</code>)."
+            return f"ℹ️ Nenhum threshold encontrado para <code>{html.escape(label)}</code> (<code>{html.escape(fp_arg)}</code>)."
+
+        if len(tokens) < 3:
+            return (
+                "Formato inválido. Use:\n"
+                "• <code>/threshold global &lt;qtd&gt; &lt;janela_min&gt; [cooldown_min]</code>\n"
+                "• <code>/threshold &lt;serviço&gt; &lt;qtd&gt; &lt;janela_min&gt; [cooldown_min]</code>\n"
+                "• <code>/threshold &lt;serviço&gt; &lt;fp:...&gt; &lt;qtd&gt; &lt;janela_min&gt; [cooldown_min]</code>"
+            )
+
+        target = tokens[0]
+        idx = 1
+        fp_arg = "*"
+        if len(tokens) >= 4 and (tokens[1].startswith("fp:") or tokens[1] == "*"):
+            fp_arg = tokens[1]
+            idx = 2
+
+        rest = tokens[idx:]
+        if len(rest) < 2:
+            return "Informe <code>&lt;qtd&gt; &lt;janela_min&gt;</code> (e opcionalmente <code>[cooldown_min]</code>)."
+        try:
+            qty = int(rest[0])
+            win_min = int(rest[1])
+            cd_min = int(rest[2]) if len(rest) >= 3 else self.config.error_cooldown_minutes
+        except ValueError:
+            return "Valores numéricos inválidos em <code>/threshold</code>."
+
+        if qty < 1 or win_min < 1 or cd_min < 0:
+            return "Use qtd >= 1, janela >= 1 e cooldown >= 0."
+
+        if target.lower() == "global":
+            scope = "global"
+            svc_name = "global"
+        else:
+            scope = "service"
+            svc_name = target
+
+        self.storage.upsert_rule(
+            scope=scope,
+            service_name=svc_name,
+            fingerprint=fp_arg,
+            action="threshold",
+            threshold=qty,
+            window_minutes=win_min,
+            cooldown_minutes=cd_min,
+            reason="Ajustado via /threshold",
+        )
+        crit_calc = max(1, math.ceil(qty * self.config.critical_threshold_ratio))
+        return (
+            f"✅ Threshold atualizado em <code>{html.escape(svc_name)}</code> "
+            f"(<code>{html.escape(fp_arg)}</code>): <b>{qty}x em {win_min}m</b> "
+            f"(cooldown {cd_min}m | CRITICAL={crit_calc}x)."
         )
 
     def _handle_command(self, text: str) -> str:
@@ -253,9 +375,13 @@ class TelegramBot:
                 "• <code>/http [app]</code> — status HTTP (2xx/4xx/5xx) e endpoints com erro\n"
                 "• <code>/anomalias [app]</code> — anomalias comportamentais recentes\n"
                 "• <code>/regras</code> — regras ativas de supressão/threshold\n"
+                "• <code>/threshold</code> — consulta ou ajusta threshold global/serviço/fp\n"
                 "• <b>Reply</b> em um alerta — cria ou remove regra via linguagem natural\n"
                 "• Pergunta livre no grupo — responde usando resumo do SQLite + IA"
             )
+
+        if cmd == "/threshold":
+            return self._handle_threshold_command(arg)
 
         if cmd == "/status":
             hosts = self.get_hosts_status() or []
@@ -374,10 +500,11 @@ class TelegramBot:
                     if r.get("scope") == "host_service" and r_host not in {"*", ""}
                     else r["service_name"]
                 )
+                r_fp = "[todos:*]" if r["fingerprint"] == "*" else r["fingerprint"]
                 lines.append(
                     f"• <b>{html.escape(r['action'])}</b> "
                     f"<code>{html.escape(target_label)}</code> "
-                    f"<code>{html.escape(r['fingerprint'])}</code>{html.escape(detail)}"
+                    f"<code>{html.escape(r_fp)}</code>{html.escape(detail)}"
                 )
             return "\n".join(lines)
 

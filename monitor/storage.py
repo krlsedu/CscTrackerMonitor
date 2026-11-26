@@ -37,6 +37,8 @@ def _normalize_fp(fp: str) -> str:
     cleaned = (fp or "").strip()
     if not cleaned:
         return ""
+    if cleaned == "*":
+        return "*"
     return cleaned if cleaned.startswith("fp:") else f"fp:{cleaned}"
 
 
@@ -63,6 +65,8 @@ class MonitorStorage:
 
         self._db_lock = threading.Lock()
         self._buf_lock = threading.Lock()
+        self._rules_lock = threading.Lock()
+        self._rules_cache: Optional[List[dict]] = None
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
@@ -788,8 +792,75 @@ class MonitorStorage:
         return deleted
 
     # ------------------------------------------------------------------
-    # Rules CRUD & Precedence
+    # Rules CRUD & Precedence (with in-RAM cache & wildcard '*' support)
     # ------------------------------------------------------------------
+    def _invalidate_rules_cache(self) -> None:
+        with self._rules_lock:
+            self._rules_cache = None
+
+    def _get_cached_rules_snapshot(
+        self, now_utc: Optional[datetime] = None
+    ) -> List[dict]:
+        now = now_utc or datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+
+        with self._rules_lock:
+            cached = self._rules_cache
+
+        if cached is None:
+            with self._db_lock:
+                rows = self._conn.execute(
+                    "SELECT * FROM rules ORDER BY updated_at DESC"
+                ).fetchall()
+            cached = [dict(row) for row in rows]
+            with self._rules_lock:
+                self._rules_cache = cached
+
+        active: List[dict] = []
+        expired_ids: List[Tuple[int]] = []
+        for row in cached:
+            exp_dt = _parse_iso_utc(row.get("expires_at"))
+            if exp_dt is not None and exp_dt <= now:
+                if row.get("id") is not None:
+                    expired_ids.append((row["id"],))
+                continue
+            active.append(row)
+
+        if expired_ids:
+            with self._db_lock:
+                with self._conn:
+                    self._conn.executemany(
+                        "DELETE FROM rules WHERE id = ?", expired_ids
+                    )
+            with self._rules_lock:
+                self._rules_cache = list(active)
+
+        return [dict(r) for r in active]
+
+    def get_all_seen_fingerprints(self) -> Set[Tuple[str, str, str, str]]:
+        seen: Set[Tuple[str, str, str, str]] = set()
+        with self._db_lock:
+            rows = self._conn.execute(
+                "SELECT host_name, app_name, service_name, fingerprint FROM error_fingerprints"
+            ).fetchall()
+        for row in rows:
+            h = self._resolve_host(row["host_name"])
+            app = (row["app_name"] or "").strip()
+            svc = _resolve_svc(app, row["service_name"])
+            fp = _normalize_fp(row["fingerprint"])
+            if fp and app:
+                seen.add((h, app, svc, fp))
+
+        with self._buf_lock:
+            for fp, h, app_name, svc in self._error_updates.keys():
+                resolved_h = self._resolve_host(h)
+                resolved_svc = _resolve_svc(app_name, svc)
+                norm_fp = _normalize_fp(fp)
+                if norm_fp and app_name:
+                    seen.add((resolved_h, app_name, resolved_svc, norm_fp))
+        return seen
+
     def upsert_rule(
         self,
         scope: str,
@@ -845,6 +916,7 @@ class MonitorStorage:
                         now_iso,
                     ),
                 )
+        self._invalidate_rules_cache()
 
     def delete_rule(
         self,
@@ -869,7 +941,10 @@ class MonitorStorage:
                     "DELETE FROM rules WHERE scope = ? AND host_name = ? AND service_name = ? AND fingerprint = ?",
                     (scope, h, svc, fp),
                 )
-                return cur.rowcount
+                deleted = cur.rowcount
+        if deleted:
+            self._invalidate_rules_cache()
+        return deleted
 
     def get_effective_rule(
         self,
@@ -883,68 +958,61 @@ class MonitorStorage:
         if not fp:
             return None
         h = self._resolve_host(host_name)
+        h_low = h.lower()
         svc = _resolve_svc(app_name, service_name)
-        now = now_utc or datetime.now(timezone.utc)
-        if now.tzinfo is None:
-            now = now.replace(tzinfo=timezone.utc)
+        app_clean = (app_name or "").strip()
+        svc_low = svc.lower()
+        app_low = app_clean.lower()
 
-        with self._db_lock:
-            rows = self._conn.execute(
-                """
-                SELECT * FROM rules
-                WHERE fingerprint = ?
-                  AND (
-                      (scope = 'host_service' AND LOWER(host_name) = LOWER(?) AND service_name IN (?, ?))
-                      OR (scope = 'service' AND service_name IN (?, ?))
-                      OR scope = 'global'
-                  )
-                ORDER BY CASE
-                    WHEN scope = 'host_service' AND LOWER(host_name) = LOWER(?) AND service_name = ? THEN 0
-                    WHEN scope = 'host_service' AND LOWER(host_name) = LOWER(?) AND service_name = ? THEN 1
-                    WHEN scope = 'service' AND service_name = ? THEN 2
-                    WHEN scope = 'service' AND service_name = ? THEN 3
-                    ELSE 4
-                END
-                """,
-                (fp, h, svc, app_name, svc, app_name, h, svc, h, app_name, svc, app_name),
-            ).fetchall()
+        active_rules = self._get_cached_rules_snapshot(now_utc=now_utc)
+        best_rank = None
+        selected = None
 
-            expired_ids = []
-            selected = None
-            for row in rows:
-                exp_dt = _parse_iso_utc(row["expires_at"])
-                if exp_dt is not None and exp_dt <= now:
-                    expired_ids.append((row["id"],))
+        for rule in active_rules:
+            r_fp = rule.get("fingerprint") or ""
+            if r_fp == fp:
+                base = 0
+            elif r_fp == "*":
+                base = 10
+            else:
+                continue
+
+            r_scope = rule.get("scope") or ""
+            r_host = (rule.get("host_name") or "*").strip()
+            r_svc = (rule.get("service_name") or "").strip()
+            r_svc_low = r_svc.lower()
+
+            if r_scope == "host_service" and r_host.lower() == h_low:
+                if r_svc == svc:
+                    rank = base + 0
+                elif r_svc == app_clean:
+                    rank = base + 1
+                elif r_svc_low in {svc_low, app_low}:
+                    rank = base + 2
+                else:
                     continue
-                if selected is None:
-                    selected = dict(row)
+            elif r_scope == "service":
+                if r_svc == svc:
+                    rank = base + 3
+                elif r_svc == app_clean:
+                    rank = base + 4
+                elif r_svc_low in {svc_low, app_low}:
+                    rank = base + 5
+                else:
+                    continue
+            elif r_scope == "global":
+                rank = base + 6
+            else:
+                continue
 
-            if expired_ids:
-                with self._conn:
-                    self._conn.executemany("DELETE FROM rules WHERE id = ?", expired_ids)
+            if best_rank is None or rank < best_rank:
+                best_rank = rank
+                selected = rule
 
-            return selected
+        return dict(selected) if selected is not None else None
 
     def list_active_rules(self, now_utc: Optional[datetime] = None) -> List[dict]:
-        now = now_utc or datetime.now(timezone.utc)
-        if now.tzinfo is None:
-            now = now.replace(tzinfo=timezone.utc)
-        with self._db_lock:
-            rows = self._conn.execute(
-                "SELECT * FROM rules ORDER BY updated_at DESC"
-            ).fetchall()
-            active = []
-            expired_ids = []
-            for row in rows:
-                exp_dt = _parse_iso_utc(row["expires_at"])
-                if exp_dt is not None and exp_dt <= now:
-                    expired_ids.append((row["id"],))
-                    continue
-                active.append(dict(row))
-            if expired_ids:
-                with self._conn:
-                    self._conn.executemany("DELETE FROM rules WHERE id = ?", expired_ids)
-            return active
+        return self._get_cached_rules_snapshot(now_utc=now_utc)
 
     # ------------------------------------------------------------------
     # Queries for Telegram Commands, /stats & Natural Language

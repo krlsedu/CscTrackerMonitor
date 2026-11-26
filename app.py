@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import gzip
 import logging
 import threading
 import time
@@ -27,6 +28,25 @@ monitor_metrics = MonitorMetrics(
     max_path_cardinality=_startup_config.max_path_cardinality,
     registry=REGISTRY,
 )
+
+
+@app.after_request
+def compress_metrics_response(response):
+    if (
+        request.path == "/metrics"
+        and response.status_code == 200
+        and not response.direct_passthrough
+        and "Content-Encoding" not in response.headers
+        and "gzip" in request.headers.get("Accept-Encoding", "").lower()
+    ):
+        raw = response.get_data()
+        if len(raw) >= 512:
+            compressed = gzip.compress(raw, compresslevel=6)
+            response.set_data(compressed)
+            response.headers["Content-Encoding"] = "gzip"
+            response.headers["Content-Length"] = str(len(compressed))
+            response.headers.add("Vary", "Accept-Encoding")
+    return response
 
 _runtime_lock = threading.Lock()
 _runtime = {

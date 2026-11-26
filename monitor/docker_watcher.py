@@ -180,7 +180,10 @@ class DockerWatcher:
 
     def _get_client(self):
         if self._client is None:
-            kwargs = {"base_url": self.docker_url}
+            kwargs = {
+                "base_url": self.docker_url,
+                "max_pool_size": self.config.docker_max_pool_size,
+            }
             if not self.is_local:
                 kwargs["timeout"] = self.config.remote_docker_timeout
             self._client = docker.DockerClient(**kwargs)
@@ -753,6 +756,7 @@ class DockerWatcher:
                 raw_message=alert_msg,
                 service_name=service_name,
                 host_name=self.host_name,
+                immediate_critical=True,
             )
 
 

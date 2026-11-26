@@ -9,13 +9,14 @@ Serviço em Python 3.15 baseado em `csctracker-py-core` (`Starter` + Flask + Wai
 - **Métricas HTTP automáticas (`method`, `path`, `status`, `duration`):** normalização de paths dinâmicos (`:id`, `:uuid`, `:hex`) e proteção contra explosão de cardinalidade no Prometheus.
 - **Checkpoint `last_stat`:** no restart, recompõe estatísticas no SQLite desde a última captura sem disparar alertas antigos nem picos no Prometheus.
 - **Bot Telegram único:**
-  - Reply em qualquer alerta para criar/remover regras (`ignore`, `snooze`, `threshold`, `remove`) via IA.
-  - Comandos diretos sem IA: `/status`, `/erros [app]`, `/lentos [app]`, `/http [app]`, `/anomalias [app]`, `/regras`, `/ajuda`.
+  - Reply em qualquer alerta (no grupo principal ou no grupo silenciado) para criar/remover regras (`ignore`, `snooze`, `threshold`, `remove`) via IA.
+  - Comandos diretos sem IA: `/status`, `/erros [app]`, `/lentos [app]`, `/http [app]`, `/anomalias [app]`, `/regras`, `/threshold`, `/ajuda`.
   - Perguntas em linguagem natural respondidas a partir do resumo do SQLite.
+  - Controle de ruído: padrão `5x/1m` para `ERROR` (`10%` arredondado para cima em `CRITICAL`), proteção anti-tempestade por serviço/global e 2º grupo silenciado opcional (`TELEGRAM_NOISE_CHAT_ID`) para 1º registro (`desde sempre` no SQLite) e excedentes de tempestade.
 - **Detecção de Anomalias Comportamentais:** spikes de volume/erros, degradação de latência/5xx/4xx (baseline por faixa horária no SQLite com warm-up de 24h), crash loops (`restart`/`die`) e silêncio súbito via opt-in (`logmonitor.watch_silence=true` ou `ANOMALY_SILENCE_SERVICES`). Opt-out por container com `logmonitor.anomaly=false`.
 
 ## Endpoints HTTP
-- `GET /metrics` — métricas no formato Prometheus (expostas nativamente pelo `Starter` via `prometheus_client.REGISTRY`, unificando métricas Flask e `monitor_*`).
+- `GET /metrics` — métricas no formato Prometheus (expostas nativamente pelo `Starter` via `prometheus_client.REGISTRY`, com compressão `gzip` automática quando suportado pelo cliente).
 - `GET /health` — status do serviço (`{"status": "UP", "monitored_containers": ...}`).
 - `GET /stats` — resumo JSON do SQLite WAL (`?hours=24&app=...&service=...&limit=10`).
 
@@ -37,12 +38,24 @@ Serviço em Python 3.15 baseado em `csctracker-py-core` (`Starter` + Flask + Wai
 | `MONITOR_FLUSH_INTERVAL_SECONDS` | `30` | Intervalo de flush em batch para o SQLite. |
 | `MONITOR_MAX_BACKFILL_HOURS` | `24` | Limite de backfill de estatísticas no boot. |
 | `MONITOR_RETENTION_DAYS` | `30` | Retenção de buckets/eventos no SQLite. |
-| `MONITOR_MAX_PATH_CARDINALITY` | `200` | Máximo de paths HTTP distintos por app no Prometheus. |
+| `MONITOR_MAX_PATH_CARDINALITY` | `80` | Máximo de paths HTTP distintos por app no Prometheus. |
+| `MONITOR_DOCKER_MAX_POOL_SIZE` | `64` | Tamanho máximo do pool HTTP do `DockerClient` por host. |
 | `HTTP_5XX_AS_ERROR` | `false` | Se `true`, promove logs HTTP `INFO`/`DEBUG` com `status >= 500` para `ERROR`. |
 | `TELEGRAM_MONITOR_TOKEN` / `TELEGRAM_TOKEN` | `""` | Token do bot Telegram. |
-| `TELEGRAM_MONITOR_CHAT_ID` | `""` | ID do grupo/chat de monitoramento. |
+| `TELEGRAM_MONITOR_CHAT_ID` | `""` | ID do grupo/chat principal de alertas. |
+| `TELEGRAM_NOISE_CHAT_ID` | `""` | ID opcional de 2º grupo (silenciado) para 1º registro e excedentes de tempestade. |
+| `MONITOR_NOISE_AI_ENABLED` | `true` | Ativa/desativa Triagem IA para mensagens enviadas ao 2º grupo silenciado. |
+| `MONITOR_NOISE_RATE_LIMIT_PER_MIN` | `15` | Limite de envios por minuto ao 2º grupo (proteção anti-429). |
 | `TELEGRAM_ALLOWED_USER_IDS` | `""` | IDs de usuários autorizados a interagir (CSV). |
 | `TELEGRAM_NL_ENABLED` | `true` | Habilita respostas em linguagem natural no grupo. |
+| `MONITOR_ERROR_THRESHOLD` | `5` | Quantidade padrão de erros `ERROR` na janela para alertar no grupo principal. |
+| `MONITOR_ERROR_WINDOW_MINUTES` | `1` | Janela padrão (min) para contabilização do threshold de `ERROR`. |
+| `MONITOR_ERROR_COOLDOWN_MINUTES` | `30` | Cooldown padrão (min) entre alertas de mesmo fingerprint. |
+| `MONITOR_CRITICAL_THRESHOLD_RATIO` | `0.10` | Fração do threshold efetivo aplicada a `CRITICAL` (`ceil(eff * ratio)`). |
+| `MONITOR_SERVICE_RATE_LIMIT` | `3` | Teto de alertas no grupo principal por serviço na janela anti-tempestade (`0` desativa). |
+| `MONITOR_SERVICE_RATE_WINDOW_MINUTES` | `10` | Janela (min) do rate-limit anti-tempestade por serviço. |
+| `MONITOR_GLOBAL_RATE_LIMIT` | `10` | Teto global de alertas no grupo principal na janela anti-tempestade (`0` desativa). |
+| `MONITOR_GLOBAL_RATE_WINDOW_MINUTES` | `10` | Janela (min) do rate-limit anti-tempestade global. |
 | `AI_PROVIDER` | `csctracker` | Provedor de IA (`csctracker` ou `none`). |
 | `AI_ENABLED` | `true` | Ativa/desativa chamadas à IA. |
 | `AI_URL` | `http://ai-processor:5000/analyze` | URL interna ou externa do gateway de IA. |

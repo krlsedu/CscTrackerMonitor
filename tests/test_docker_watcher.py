@@ -41,7 +41,9 @@ class TestDockerWatcher(unittest.TestCase):
             metrics=self.metrics,
             async_dispatch=False,
         )
-        self.boot_ts = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
+        self.boot_ts = (datetime.now(timezone.utc) - timedelta(minutes=30)).replace(
+            microsecond=0
+        )
 
     def tearDown(self):
         self.storage.close()
@@ -87,11 +89,25 @@ class TestDockerWatcher(unittest.TestCase):
     @patch("monitor.alert_engine.requests.post")
     def test_backfill_before_boot_updates_sqlite_only_and_post_boot_alerts(self, mock_post):
         mock_post.return_value = MagicMock(status_code=200)
+        cfg = MonitorConfig(
+            db_path=self.db_path,
+            telegram_token="tg-token",
+            telegram_chat_id="-100999",
+            max_backfill_hours=24,
+            error_threshold=1,
+        )
+        alert_engine = AlertEngine(
+            config=cfg,
+            storage=self.storage,
+            ai_provider=NullAIProvider(),
+            metrics=self.metrics,
+            async_dispatch=False,
+        )
         watcher = DockerWatcher(
-            config=self.config,
+            config=cfg,
             storage=self.storage,
             metrics=self.metrics,
-            alert_engine=self.alert_engine,
+            alert_engine=alert_engine,
             docker_client=MagicMock(),
             boot_ts=self.boot_ts,
         )
@@ -315,6 +331,29 @@ class TestDockerWatcher(unittest.TestCase):
         self.assertNotIn("demux", called_kwargs)
         valid_params = set(inspect.signature(ContainerApiMixin.logs).parameters.keys())
         self.assertTrue(set(called_kwargs.keys()).issubset(valid_params))
+
+    @patch("monitor.docker_watcher.docker.DockerClient")
+    def test_docker_client_uses_configured_max_pool_size(self, mock_docker_cls):
+        cfg = MonitorConfig(
+            db_path=self.db_path,
+            docker_max_pool_size=64,
+            remote_docker_timeout=15,
+        )
+        watcher = DockerWatcher(
+            config=cfg,
+            storage=self.storage,
+            metrics=self.metrics,
+            alert_engine=self.alert_engine,
+            host_name="Vigilante",
+            docker_url="tcp://100.70.132.77:7007",
+            is_local=False,
+        )
+        watcher._get_client()
+        mock_docker_cls.assert_called_once_with(
+            base_url="tcp://100.70.132.77:7007",
+            max_pool_size=64,
+            timeout=15,
+        )
 
 
 if __name__ == "__main__":

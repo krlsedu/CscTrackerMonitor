@@ -1,11 +1,12 @@
 from collections import OrderedDict, deque
-from datetime import datetime
+from datetime import datetime, timezone
 import html
+import math
 import re
 import sys
 import threading
 import time
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Set, Tuple
 
 import requests
 
@@ -87,14 +88,32 @@ class AlertEngine:
 
         self._lock = threading.Lock()
         self._seen_fingerprints: OrderedDict[Tuple[str, str, str, str], float] = OrderedDict()
+        self._known_fingerprints: Set[Tuple[str, str, str, str]] = set()
         self._occurrences: Dict[Tuple[str, str, str, str], deque] = {}
         self._cooldown_until: Dict[Tuple[str, str, str, str], float] = {}
         self._ai_summaries: Dict[Tuple[str, str, str, str], str] = {}
-        self._dispatch_semaphore = threading.Semaphore(4)
+        self._service_sent_mono: Dict[Tuple[str, str], deque] = {}
+        self._global_sent_mono: deque = deque()
+        self._storm_notice_until: Dict[Tuple[str, str], float] = {}
+        self._noise_sent_mono: deque = deque()
+        self._dispatch_semaphore = threading.Semaphore(6)
+        self.hydrate_seen_fingerprints()
 
     @property
     def telegram_enabled(self) -> bool:
         return bool(self.config.telegram_token and self.config.telegram_chat_id)
+
+    @property
+    def noise_telegram_enabled(self) -> bool:
+        return bool(self.config.telegram_token and self.config.telegram_noise_chat_id)
+
+    def hydrate_seen_fingerprints(self) -> int:
+        if not hasattr(self.storage, "get_all_seen_fingerprints"):
+            return 0
+        seen = self.storage.get_all_seen_fingerprints()
+        with self._lock:
+            self._known_fingerprints.update(seen)
+            return len(self._known_fingerprints)
 
     @staticmethod
     def is_ai_allowed_for_app(app_name: str, service_name: str = "") -> bool:
@@ -112,7 +131,7 @@ class AlertEngine:
             self._cooldown_until.pop(evicted, None)
             self._ai_summaries.pop(evicted, None)
 
-    def should_alert(
+    def _evaluate_alert(
         self,
         app_name: str,
         fingerprint: str,
@@ -121,9 +140,10 @@ class AlertEngine:
         now_utc: Optional[datetime] = None,
         service_name: str = "",
         host_name: str = "",
-    ) -> Tuple[bool, str, int]:
+        immediate_critical: bool = False,
+    ) -> Tuple[str, str, int]:
         if not fingerprint:
-            return False, "empty_fingerprint", 0
+            return "none", "empty_fingerprint", 0
 
         host = (host_name or self.config.host_name or "VPS").strip()
         svc = (service_name or app_name).strip()
@@ -135,71 +155,159 @@ class AlertEngine:
         norm_level = (level or "ERROR").upper()
 
         with self._lock:
+            is_first_seen = key not in self._known_fingerprints
+            self._known_fingerprints.add(key)
+            self._touch_seen(key, mono)
+
             if rule is not None:
                 action = rule["action"]
                 if action == "ignore":
-                    return False, "ignored_by_rule", 0
+                    return "none", "ignored_by_rule", 0
                 if action == "snooze":
-                    return False, "snoozed_by_rule", 0
-                if action == "threshold":
-                    self._touch_seen(key, mono)
-                    if mono < self._cooldown_until.get(key, 0.0):
-                        return False, "rule_cooldown", 0
-                    threshold = _safe_positive_int(
-                        rule.get("threshold"), self.config.known_threshold
-                    )
-                    window_min = _safe_positive_int(
-                        rule.get("window_minutes"), self.config.known_window_minutes
-                    )
-                    cooldown_min = _safe_non_negative_int(
-                        rule.get("cooldown_minutes"), self.config.known_cooldown_minutes
-                    )
-                    dq = self._occurrences.setdefault(key, deque())
-                    dq.append(mono)
-                    cutoff = mono - window_min * 60.0
-                    while dq and dq[0] < cutoff:
-                        dq.popleft()
-                    if len(dq) >= threshold:
-                        count = len(dq)
-                        dq.clear()
-                        self._cooldown_until[key] = mono + cooldown_min * 60.0
-                        return True, "rule_threshold", count
-                    return False, "rule_below_threshold", len(dq)
+                    return "none", "snoozed_by_rule", 0
+
+            has_threshold_rule = rule is not None and rule["action"] == "threshold"
+            eff_threshold = (
+                _safe_positive_int(rule.get("threshold"), self.config.error_threshold)
+                if has_threshold_rule
+                else self.config.error_threshold
+            )
+            eff_window = (
+                _safe_positive_int(
+                    rule.get("window_minutes"), self.config.error_window_minutes
+                )
+                if has_threshold_rule
+                else self.config.error_window_minutes
+            )
+            eff_cooldown = (
+                _safe_non_negative_int(
+                    rule.get("cooldown_minutes"), self.config.error_cooldown_minutes
+                )
+                if has_threshold_rule
+                else self.config.error_cooldown_minutes
+            )
 
             if norm_level == "CRITICAL":
-                self._touch_seen(key, mono)
                 if mono < self._cooldown_until.get(key, 0.0):
-                    return False, "critical_cooldown", 0
-                self._cooldown_until[key] = (
-                    mono + self.config.critical_cooldown_minutes * 60.0
+                    return "none", "critical_cooldown", 0
+                crit_threshold = (
+                    1
+                    if immediate_critical
+                    else max(1, math.ceil(eff_threshold * self.config.critical_threshold_ratio))
                 )
-                self._occurrences.pop(key, None)
-                return True, "critical_immediate", 1
-
-            if key not in self._seen_fingerprints:
-                self._touch_seen(key, mono)
-                self._cooldown_until[key] = (
-                    mono + self.config.unknown_cooldown_minutes * 60.0
+                crit_cooldown = (
+                    _safe_non_negative_int(
+                        rule.get("cooldown_minutes"), self.config.critical_cooldown_minutes
+                    )
+                    if has_threshold_rule
+                    else self.config.critical_cooldown_minutes
                 )
-                return True, "first_seen_error", 1
+                if crit_threshold <= 1:
+                    self._cooldown_until[key] = mono + crit_cooldown * 60.0
+                    self._occurrences.pop(key, None)
+                    return "main", "critical_immediate", 1
 
-            self._touch_seen(key, mono)
+                dq = self._occurrences.setdefault(key, deque())
+                dq.append(mono)
+                cutoff = mono - eff_window * 60.0
+                while dq and dq[0] < cutoff:
+                    dq.popleft()
+                if len(dq) >= crit_threshold:
+                    count = len(dq)
+                    dq.clear()
+                    self._cooldown_until[key] = mono + crit_cooldown * 60.0
+                    return "main", "critical_threshold", count
+                if is_first_seen and self.noise_telegram_enabled:
+                    return "noise", "first_seen_noise", 1
+                return "none", "critical_below_threshold", len(dq)
+
             if mono < self._cooldown_until.get(key, 0.0):
-                return False, "known_cooldown", 0
+                return "none", "error_cooldown", 0
 
             dq = self._occurrences.setdefault(key, deque())
             dq.append(mono)
-            cutoff = mono - self.config.known_window_minutes * 60.0
+            cutoff = mono - eff_window * 60.0
             while dq and dq[0] < cutoff:
                 dq.popleft()
-            if len(dq) >= self.config.known_threshold:
+            if len(dq) >= eff_threshold:
                 count = len(dq)
                 dq.clear()
-                self._cooldown_until[key] = (
-                    mono + self.config.known_cooldown_minutes * 60.0
-                )
-                return True, "known_threshold", count
-            return False, "known_below_threshold", len(dq)
+                self._cooldown_until[key] = mono + eff_cooldown * 60.0
+                reason = "rule_threshold" if has_threshold_rule else "error_threshold"
+                return "main", reason, count
+            if is_first_seen and self.noise_telegram_enabled:
+                return "noise", "first_seen_noise", 1
+            return "none", "below_threshold", len(dq)
+
+    def should_alert(
+        self,
+        app_name: str,
+        fingerprint: str,
+        level: str,
+        now_mono: Optional[float] = None,
+        now_utc: Optional[datetime] = None,
+        service_name: str = "",
+        host_name: str = "",
+        immediate_critical: bool = False,
+    ) -> Tuple[bool, str, int]:
+        route, reason, count = self._evaluate_alert(
+            app_name=app_name,
+            fingerprint=fingerprint,
+            level=level,
+            now_mono=now_mono,
+            now_utc=now_utc,
+            service_name=service_name,
+            host_name=host_name,
+            immediate_critical=immediate_critical,
+        )
+        return route == "main", reason, count
+
+    def _consume_main_rate_limit(
+        self, host: str, svc: str, mono: float
+    ) -> Tuple[bool, str, bool, int, int]:
+        svc_limit = self.config.service_rate_limit
+        svc_win = self.config.service_rate_window_minutes
+        glob_limit = self.config.global_rate_limit
+        glob_win = self.config.global_rate_window_minutes
+
+        with self._lock:
+            svc_key = (host, svc)
+            svc_dq = self._service_sent_mono.setdefault(svc_key, deque())
+            svc_cutoff = mono - svc_win * 60.0
+            while svc_dq and svc_dq[0] < svc_cutoff:
+                svc_dq.popleft()
+
+            glob_cutoff = mono - glob_win * 60.0
+            while self._global_sent_mono and self._global_sent_mono[0] < glob_cutoff:
+                self._global_sent_mono.popleft()
+
+            if svc_limit > 0 and len(svc_dq) >= svc_limit:
+                send_notice = mono >= self._storm_notice_until.get(svc_key, 0.0)
+                if send_notice:
+                    self._storm_notice_until[svc_key] = mono + svc_win * 60.0
+                return False, "service", send_notice, svc_win, svc_limit
+
+            if glob_limit > 0 and len(self._global_sent_mono) >= glob_limit:
+                glob_key = ("*", "__global__")
+                send_notice = mono >= self._storm_notice_until.get(glob_key, 0.0)
+                if send_notice:
+                    self._storm_notice_until[glob_key] = mono + glob_win * 60.0
+                return False, "global", send_notice, glob_win, glob_limit
+
+            svc_dq.append(mono)
+            self._global_sent_mono.append(mono)
+            return True, "", False, 0, 0
+
+    def _consume_noise_rate_limit(self, mono: float) -> bool:
+        limit = self.config.noise_rate_limit_per_minute
+        with self._lock:
+            cutoff = mono - 60.0
+            while self._noise_sent_mono and self._noise_sent_mono[0] < cutoff:
+                self._noise_sent_mono.popleft()
+            if len(self._noise_sent_mono) >= limit:
+                return False
+            self._noise_sent_mono.append(mono)
+            return True
 
     def format_telegram_message(
         self,
@@ -223,14 +331,24 @@ class AlertEngine:
         safe_level = html.escape((level or "ERROR").upper(), quote=False)
         safe_fp = html.escape(fingerprint, quote=False)
 
+        prefix = ""
+        if reason == "first_seen_noise":
+            prefix = "🆕 <b>[1º Registro]</b> "
+        elif reason == "storm_suppressed":
+            prefix = "⛈️ <b>[Tempestade]</b> "
         emoji = "🚨" if safe_level == "CRITICAL" else "⚠️"
-        header_lines = [f"{emoji} <b>{safe_level}</b> em <code>{safe_app}</code>"]
+        header_lines = [f"{prefix}{emoji} <b>{safe_level}</b> em <code>{safe_app}</code>"]
         header_lines.append(f"🖥️ Host: <code>{safe_host}</code>")
         if svc and svc != app_name:
             header_lines.append(f"🧩 Serviço: <code>{safe_svc}</code>")
         if container_name and container_name not in {app_name, svc}:
             header_lines.append(f"🐳 Container: <code>{safe_container}</code>")
-        if count > 1 or reason in {"known_threshold", "rule_threshold"}:
+        if count > 1 or reason in {
+            "error_threshold",
+            "critical_threshold",
+            "known_threshold",
+            "rule_threshold",
+        }:
             header_lines.append(f"🔁 Recorrência: {count}x na janela")
 
         header = "\n".join(header_lines)
@@ -258,15 +376,16 @@ class AlertEngine:
             message = f"{header}\n\n<pre>{truncated_body}</pre>{ai_section}\n\n{footer}"
         return message
 
-    def _send_telegram(self, text: str) -> bool:
-        if not self.telegram_enabled:
+    def _send_telegram(self, text: str, chat_id: Optional[str] = None) -> bool:
+        target_chat_id = (chat_id or self.config.telegram_chat_id or "").strip()
+        if not self.config.telegram_token or not target_chat_id:
             return False
         url = f"https://api.telegram.org/bot{self.config.telegram_token}/sendMessage"
         try:
             resp = requests.post(
                 url,
                 json={
-                    "chat_id": self.config.telegram_chat_id,
+                    "chat_id": target_chat_id,
                     "text": text,
                     "parse_mode": "HTML",
                 },
@@ -291,6 +410,8 @@ class AlertEngine:
         reason: str,
         count: int,
         host_name: str = "",
+        target_chat_id: Optional[str] = None,
+        allow_ai: bool = True,
     ) -> None:
         host = (host_name or self.config.host_name or "VPS").strip()
         key = (host, app_name, service_name, fingerprint)
@@ -303,7 +424,7 @@ class AlertEngine:
             if ai_summary:
                 with self._lock:
                     self._ai_summaries[key] = ai_summary
-        if ai_summary is None and self.is_ai_allowed_for_app(app_name, service_name):
+        if ai_summary is None and allow_ai and self.is_ai_allowed_for_app(app_name, service_name):
             ai_summary = self.ai_provider.triage_error(app_name, level, sanitized_body)
             if ai_summary:
                 ai_summary = sanitize_sensitive_data(ai_summary)
@@ -325,8 +446,36 @@ class AlertEngine:
             service_name=service_name,
             host_name=host,
         )
-        if self._send_telegram(msg) and self.metrics is not None:
+        if self._send_telegram(msg, chat_id=target_chat_id) and self.metrics is not None:
             self.metrics.record_alert(app_name, level, reason, service=service_name, host=host)
+
+    def _submit_dispatch(self, thread_name: str, fn) -> bool:
+        if not self.async_dispatch:
+            fn()
+            return True
+        if not self._dispatch_semaphore.acquire(blocking=False):
+            _stderr(f"Fila de envio cheia; alerta descartado ({thread_name})")
+            return False
+
+        def _worker():
+            try:
+                fn()
+            except Exception as exc:
+                _stderr(f"Erro no worker de alerta ({thread_name}): {exc}")
+            finally:
+                self._dispatch_semaphore.release()
+
+        try:
+            threading.Thread(
+                target=_worker,
+                daemon=True,
+                name=thread_name,
+            ).start()
+            return True
+        except Exception as exc:
+            self._dispatch_semaphore.release()
+            _stderr(f"Falha ao iniciar thread de alerta ({thread_name}): {exc}")
+            return False
 
     def handle_alert(
         self,
@@ -339,46 +488,59 @@ class AlertEngine:
         now_utc: Optional[datetime] = None,
         service_name: str = "",
         host_name: str = "",
+        immediate_critical: bool = False,
     ) -> bool:
-        if not self.telegram_enabled:
+        if not self.telegram_enabled and not self.noise_telegram_enabled:
             return False
 
         host = (host_name or self.config.host_name or "VPS").strip()
         svc = (service_name or app_name).strip()
-        should_send, reason, count = self.should_alert(
+        mono = time.monotonic() if now_mono is None else now_mono
+        route, reason, count = self._evaluate_alert(
             app_name=app_name,
             fingerprint=fingerprint,
             level=level,
-            now_mono=now_mono,
+            now_mono=mono,
             now_utc=now_utc,
             service_name=svc,
             host_name=host,
+            immediate_critical=immediate_critical,
         )
-        if not should_send:
+        if route == "none":
             return False
 
         sanitized_body = sanitize_sensitive_data(raw_message)
-        if not self.async_dispatch:
-            self._dispatch(
-                app_name=app_name,
-                service_name=svc,
-                container_name=container_name,
-                fingerprint=fingerprint,
-                level=level,
-                sanitized_body=sanitized_body,
-                reason=reason,
-                count=count,
-                host_name=host,
+
+        if route == "noise":
+            if not self.noise_telegram_enabled or not self._consume_noise_rate_limit(mono):
+                return False
+            return self._submit_dispatch(
+                f"noise-{fingerprint}",
+                lambda: self._dispatch(
+                    app_name=app_name,
+                    service_name=svc,
+                    container_name=container_name,
+                    fingerprint=fingerprint,
+                    level=level,
+                    sanitized_body=sanitized_body,
+                    reason="first_seen_noise",
+                    count=count,
+                    host_name=host,
+                    target_chat_id=self.config.telegram_noise_chat_id,
+                    allow_ai=self.config.noise_ai_enabled,
+                ),
             )
-            return True
 
-        if not self._dispatch_semaphore.acquire(blocking=False):
-            _stderr(f"Fila de envio cheia; alerta descartado ({fingerprint})")
-            return False
-
-        def _worker():
-            try:
-                self._dispatch(
+        # route == "main"
+        allowed, storm_scope, send_storm_notice, win_min, limit_val = (
+            self._consume_main_rate_limit(host, svc, mono)
+        )
+        if allowed:
+            if not self.telegram_enabled:
+                return False
+            return self._submit_dispatch(
+                f"alert-{fingerprint}",
+                lambda: self._dispatch(
                     app_name=app_name,
                     service_name=svc,
                     container_name=container_name,
@@ -388,23 +550,62 @@ class AlertEngine:
                     reason=reason,
                     count=count,
                     host_name=host,
-                )
-            except Exception as exc:
-                _stderr(f"Erro no worker de alerta ({fingerprint}): {exc}")
-            finally:
-                self._dispatch_semaphore.release()
+                    target_chat_id=self.config.telegram_chat_id,
+                    allow_ai=True,
+                ),
+            )
 
-        try:
-            threading.Thread(
-                target=_worker,
-                daemon=True,
-                name=f"alert-{fingerprint}",
-            ).start()
-            return True
-        except Exception as exc:
-            self._dispatch_semaphore.release()
-            _stderr(f"Falha ao iniciar thread de alerta ({fingerprint}): {exc}")
-            return False
+        dispatched = False
+        if send_storm_notice and self.telegram_enabled:
+            safe_host = html.escape(host, quote=False)
+            safe_svc = html.escape(svc, quote=False)
+            scope_desc = (
+                f"serviço <code>{safe_svc}</code> (Host: <code>{safe_host}</code>)"
+                if storm_scope == "service"
+                else "canal principal (global)"
+            )
+            noise_hint = (
+                " Os excedentes foram redirecionados para o grupo silenciado."
+                if self.noise_telegram_enabled
+                else " Os excedentes permanecem registrados no SQLite (/erros) e Prometheus."
+            )
+            storm_text = (
+                f"⛈️ <b>TEMPESTADE DE ALERTAS</b>\n"
+                f"Limite de <b>{limit_val} alertas em {win_min}m</b> atingido para {scope_desc}.\n"
+                f"Alertas individuais suprimidos temporariamente neste grupo.{noise_hint}"
+            )
+            self._submit_dispatch(
+                f"storm-{svc[:12]}",
+                lambda: (
+                    self._send_telegram(storm_text, chat_id=self.config.telegram_chat_id)
+                    and self.metrics is not None
+                    and self.metrics.record_alert(
+                        app_name, "WARNING", f"storm_{storm_scope}", service=svc, host=host
+                    )
+                ),
+            )
+            dispatched = True
+
+        if self.noise_telegram_enabled and self._consume_noise_rate_limit(mono):
+            if self._submit_dispatch(
+                f"noise-storm-{fingerprint}",
+                lambda: self._dispatch(
+                    app_name=app_name,
+                    service_name=svc,
+                    container_name=container_name,
+                    fingerprint=fingerprint,
+                    level=level,
+                    sanitized_body=sanitized_body,
+                    reason="storm_suppressed",
+                    count=count,
+                    host_name=host,
+                    target_chat_id=self.config.telegram_noise_chat_id,
+                    allow_ai=self.config.noise_ai_enabled,
+                ),
+            ):
+                dispatched = True
+
+        return dispatched
 
     def format_anomaly_telegram_message(
         self,

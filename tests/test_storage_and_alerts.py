@@ -24,9 +24,9 @@ class TestStorageMetricsAndAlerts(unittest.TestCase):
             telegram_chat_id="-100999",
             unknown_cooldown_minutes=15,
             critical_cooldown_minutes=15,
-            known_threshold=3,
-            known_window_minutes=5,
-            known_cooldown_minutes=30,
+            error_threshold=5,
+            error_window_minutes=1,
+            error_cooldown_minutes=30,
         )
 
     def tearDown(self):
@@ -94,23 +94,24 @@ class TestStorageMetricsAndAlerts(unittest.TestCase):
         )
 
         fp = "fp:err998877"
-        # Unknown error -> immediate alert
-        ok, reason, _ = engine.should_alert("OrderApp", fp, "ERROR", now_mono=10.0)
-        self.assertTrue(ok)
-        self.assertEqual(reason, "first_seen_error")
+        # Default ERROR policy: NO alert on 1st..4th occurrence; fires at 5th in 1m window
+        for i in range(4):
+            ok, reason, seen_cnt = engine.should_alert(
+                "OrderApp", fp, "ERROR", now_mono=10.0 + i * 10.0
+            )
+            self.assertFalse(ok)
+            self.assertEqual(reason, "below_threshold")
+            self.assertEqual(seen_cnt, i + 1)
 
-        # During 15m cooldown -> suppressed
-        ok, reason, _ = engine.should_alert("OrderApp", fp, "ERROR", now_mono=100.0)
+        ok, reason, count = engine.should_alert("OrderApp", fp, "ERROR", now_mono=50.0)
+        self.assertTrue(ok)
+        self.assertEqual(reason, "error_threshold")
+        self.assertEqual(count, 5)
+
+        # During 30m cooldown -> suppressed
+        ok, reason, _ = engine.should_alert("OrderApp", fp, "ERROR", now_mono=200.0)
         self.assertFalse(ok)
-        self.assertEqual(reason, "known_cooldown")
-
-        # After cooldown -> known requires >= 3 in 5m
-        self.assertFalse(engine.should_alert("OrderApp", fp, "ERROR", now_mono=1000.0)[0])
-        self.assertFalse(engine.should_alert("OrderApp", fp, "ERROR", now_mono=1050.0)[0])
-        ok, reason, count = engine.should_alert("OrderApp", fp, "ERROR", now_mono=1100.0)
-        self.assertTrue(ok)
-        self.assertEqual(reason, "known_threshold")
-        self.assertEqual(count, 3)
+        self.assertEqual(reason, "error_cooldown")
 
         # Anti-loop blocks AI for CscTrackerIA / CscTrackerAI / CscTrackerMonitor
         self.assertFalse(AlertEngine.is_ai_allowed_for_app("CscTrackerIA"))
@@ -127,6 +128,7 @@ class TestStorageMetricsAndAlerts(unittest.TestCase):
                 level="CRITICAL",
                 raw_message="sk-proj-secret1234567890 <boom> & " + ("x" * 5000),
                 now_mono=50.0,
+                immediate_critical=True,
             )
             ai_mock.triage_error.assert_not_called()
             sent_text = mock_post.call_args.kwargs["json"]["text"]
@@ -320,10 +322,18 @@ class TestStorageMetricsAndAlerts(unittest.TestCase):
                 migrated.close()
 
     def test_alert_engine_reuses_cached_ai_summary_across_recurrences_and_restarts(self):
+        cfg = MonitorConfig(
+            db_path=self.db_path,
+            telegram_token="tg-token",
+            telegram_chat_id="-100999",
+            error_threshold=3,
+            error_window_minutes=5,
+            error_cooldown_minutes=10,
+        )
         ai_mock = MagicMock()
         ai_mock.triage_error.return_value = "Timeout ao conectar no Postgres"
         engine = AlertEngine(
-            config=self.config,
+            config=cfg,
             storage=self.storage,
             ai_provider=ai_mock,
             async_dispatch=False,
@@ -338,14 +348,16 @@ class TestStorageMetricsAndAlerts(unittest.TestCase):
         with patch("monitor.alert_engine.requests.post") as mock_post:
             mock_post.return_value = MagicMock(status_code=200)
 
-            # 1st alert -> calls AI once and saves ai_summary
+            # First 3 occurrences -> calls AI once and saves ai_summary
+            self.assertFalse(engine.handle_alert(app, "order-1", fp, "ERROR", "Connection timed out", now_mono=10.0, service_name=svc))
+            self.assertFalse(engine.handle_alert(app, "order-1", fp, "ERROR", "Connection timed out", now_mono=12.0, service_name=svc))
             sent1 = engine.handle_alert(
                 app_name=app,
                 container_name="order-1",
                 fingerprint=fp,
                 level="ERROR",
                 raw_message="Connection timed out",
-                now_mono=10.0,
+                now_mono=15.0,
                 service_name=svc,
             )
             self.assertTrue(sent1)
@@ -355,16 +367,16 @@ class TestStorageMetricsAndAlerts(unittest.TestCase):
                 mock_post.call_args.kwargs["json"]["text"],
             )
 
-            # Recurrence after 15m cooldown + threshold (3x in 5m) -> reuses cached summary
-            engine.handle_alert(app, "order-1", fp, "ERROR", "Connection timed out", now_mono=1000.0, service_name=svc)
-            engine.handle_alert(app, "order-1", fp, "ERROR", "Connection timed out", now_mono=1020.0, service_name=svc)
+            # Recurrence after 10m cooldown + threshold (3x in 5m) -> reuses cached summary
+            engine.handle_alert(app, "order-1", fp, "ERROR", "Connection timed out", now_mono=700.0, service_name=svc)
+            engine.handle_alert(app, "order-1", fp, "ERROR", "Connection timed out", now_mono=720.0, service_name=svc)
             sent2 = engine.handle_alert(
                 app_name=app,
                 container_name="order-1",
                 fingerprint=fp,
                 level="ERROR",
                 raw_message="Connection timed out",
-                now_mono=1040.0,
+                now_mono=740.0,
                 service_name=svc,
             )
             self.assertTrue(sent2)
@@ -377,18 +389,20 @@ class TestStorageMetricsAndAlerts(unittest.TestCase):
             # Simulate container restart: flush to SQLite and create a fresh AlertEngine
             self.storage.flush()
             restarted_engine = AlertEngine(
-                config=self.config,
+                config=cfg,
                 storage=self.storage,
                 ai_provider=ai_mock,
                 async_dispatch=False,
             )
+            restarted_engine.handle_alert(app, "order-1", fp, "ERROR", "Connection timed out", now_mono=10.0, service_name=svc)
+            restarted_engine.handle_alert(app, "order-1", fp, "ERROR", "Connection timed out", now_mono=12.0, service_name=svc)
             sent3 = restarted_engine.handle_alert(
                 app_name=app,
                 container_name="order-1",
                 fingerprint=fp,
                 level="ERROR",
                 raw_message="Connection timed out",
-                now_mono=10.0,
+                now_mono=15.0,
                 service_name=svc,
             )
             self.assertTrue(sent3)
@@ -468,6 +482,112 @@ class TestStorageMetricsAndAlerts(unittest.TestCase):
                     )
             finally:
                 migrated.close()
+
+    def test_wildcard_rules_precedence_and_ram_cache(self):
+        now = datetime(2026, 11, 26, 10, 0, 0, tzinfo=timezone.utc)
+        fp = "fp:wild001122"
+        self.storage.upsert_rule("global", "global", "*", "threshold", threshold=20, window_minutes=2, cooldown_minutes=15)
+        self.storage.upsert_rule("service", "bff", "*", "threshold", threshold=30, window_minutes=5, cooldown_minutes=30)
+        self.storage.upsert_rule("host_service", "bff", "*", "threshold", threshold=40, window_minutes=5, cooldown_minutes=30, host_name="Vigilante")
+
+        r_vps = self.storage.get_effective_rule("Bff", fp, now_utc=now, service_name="bff", host_name="VPS")
+        self.assertEqual(r_vps["threshold"], 30)
+        r_vig = self.storage.get_effective_rule("Bff", fp, now_utc=now, service_name="bff", host_name="Vigilante")
+        self.assertEqual(r_vig["threshold"], 40)
+        r_other = self.storage.get_effective_rule("Other", fp, now_utc=now, service_name="other", host_name="VPS")
+        self.assertEqual(r_other["threshold"], 20)
+
+        # Specific fingerprint rule overrides wildcard '*'
+        self.storage.upsert_rule("service", "bff", fp, "threshold", threshold=2, window_minutes=1, cooldown_minutes=10)
+        r_specific = self.storage.get_effective_rule("Bff", fp, now_utc=now, service_name="bff", host_name="Vigilante")
+        self.assertEqual(r_specific["threshold"], 2)
+
+        # Warm cache serves reads without SQLite lock/query until invalidated
+        with patch.object(self.storage, "_db_lock", side_effect=AssertionError("Should read from RAM cache")):
+            cached_rule = self.storage.get_effective_rule("Bff", fp, now_utc=now, service_name="bff", host_name="VPS")
+            self.assertEqual(cached_rule["threshold"], 2)
+
+    def test_critical_ratio_antistorm_noise_group_and_forever_hydration(self):
+        # 1. CRITICAL = ceil(10% of effective threshold)
+        cfg = MonitorConfig(
+            db_path=self.db_path,
+            telegram_token="tg-token",
+            telegram_chat_id="-100999",
+            telegram_noise_chat_id="-100888",
+            noise_ai_enabled=True,
+            error_threshold=25,
+            error_window_minutes=2,
+            critical_threshold_ratio=0.10,
+            service_rate_limit=2,
+            service_rate_window_minutes=10,
+            global_rate_limit=3,
+            global_rate_window_minutes=10,
+        )
+        ai_mock = MagicMock()
+        ai_mock.triage_error.return_value = "Falha de conexão"
+        ai_mock.analyze_anomaly.return_value = "Desvio de host"
+        engine = AlertEngine(cfg, self.storage, ai_mock, async_dispatch=False)
+
+        with patch("monitor.alert_engine.requests.post") as mock_post:
+            mock_post.return_value = MagicMock(status_code=200)
+
+            # CRITICAL threshold for eff=25 -> ceil(2.5) = 3
+            # 1st CRITICAL goes to noise chat with AI enabled
+            ok1 = engine.handle_alert("PayApp", "pay-1", "fp:crit1", "CRITICAL", "Crash 1", now_mono=10.0)
+            self.assertTrue(ok1)
+            self.assertEqual(mock_post.call_count, 1)
+            self.assertEqual(mock_post.call_args.kwargs["json"]["chat_id"], "-100888")
+            self.assertIn("[1º Registro]", mock_post.call_args.kwargs["json"]["text"])
+            self.assertEqual(ai_mock.triage_error.call_count, 1)
+
+            # 2nd CRITICAL -> below threshold (no duplicate noise, not main yet)
+            self.assertFalse(engine.handle_alert("PayApp", "pay-1", "fp:crit1", "CRITICAL", "Crash 2", now_mono=15.0))
+            # 3rd CRITICAL -> hits ceil(2.5)=3 -> goes to MAIN group reusing cached AI
+            ok3 = engine.handle_alert("PayApp", "pay-1", "fp:crit1", "CRITICAL", "Crash 3", now_mono=20.0)
+            self.assertTrue(ok3)
+            self.assertEqual(mock_post.call_args.kwargs["json"]["chat_id"], "-100999")
+            self.assertEqual(ai_mock.triage_error.call_count, 1)
+
+            # Anti-storm: trigger 2nd main alert on same service (hits service_rate_limit=2)
+            # Then 3rd distinct fp hitting threshold overflows to TEMPESTADE notice on main + noise group
+            self.storage.upsert_rule("service", "PayApp", "*", "threshold", threshold=1, window_minutes=1, cooldown_minutes=0)
+            calls_before = mock_post.call_count
+            engine.handle_alert("PayApp", "pay-1", "fp:err2", "ERROR", "Err 2", now_mono=30.0)
+            engine.handle_alert("PayApp", "pay-1", "fp:err3", "ERROR", "Err 3", now_mono=31.0)
+            new_calls = mock_post.call_args_list[calls_before:]
+            storm_main = [c for c in new_calls if c.kwargs["json"]["chat_id"] == "-100999" and "TEMPESTADE DE ALERTAS" in c.kwargs["json"]["text"]]
+            storm_noise = [c for c in new_calls if c.kwargs["json"]["chat_id"] == "-100888" and "[Tempestade]" in c.kwargs["json"]["text"]]
+            self.assertEqual(len(storm_main), 1)
+            self.assertGreaterEqual(len(storm_noise), 1)
+
+            # handle_anomaly_alert with now_utc=None works cleanly (timezone bug fixed)
+            self.assertTrue(
+                engine.handle_anomaly_alert(
+                    app_name="DockerHost",
+                    service_name="Vigilante",
+                    anomaly_type="host_offline",
+                    title="HOST OFFLINE",
+                    fingerprint="fp:hostoff1",
+                    summary_text="Host offline",
+                    level="CRITICAL",
+                    now_mono=50.0,
+                    now_utc=None,
+                    host_name="Vigilante",
+                )
+            )
+
+        # 2. Forever SQLite hydration across restarts: pre-existing fp from 40 days ago MUST NOT resend [1º Registro]
+        old_ts = datetime.now(timezone.utc) - timedelta(days=40)
+        self.storage.record_error("fp:forever1", "LegacySvc", "ERROR", old_ts, "Old boom", service_name="legacy")
+        self.storage.flush()
+        rebooted = AlertEngine(cfg, self.storage, ai_mock, async_dispatch=False)
+        with patch("monitor.alert_engine.requests.post") as mock_post:
+            mock_post.return_value = MagicMock(status_code=200)
+            sent = rebooted.handle_alert(
+                "LegacySvc", "legacy-1", "fp:forever1", "ERROR", "Old boom", now_mono=10.0, service_name="legacy"
+            )
+            self.assertFalse(sent)
+            mock_post.assert_not_called()
 
 
 if __name__ == "__main__":

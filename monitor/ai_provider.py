@@ -16,15 +16,18 @@ _RULE_PROMPT_TEMPLATE = (
     '{{\n'
     '  "action": "ignore | threshold | snooze | remove",\n'
     '  "scope": "host_service | service | global",\n'
+    '  "apply_to_all_errors": false,\n'
     '  "threshold": <int opcional >= 1 para action=threshold>,\n'
-    '  "window_minutes": <int opcional >= 1 para action=threshold, padrão 5>,\n'
+    '  "window_minutes": <int opcional >= 1 para action=threshold, padrão 1>,\n'
     '  "cooldown_minutes": <int opcional >= 0 para action=threshold, padrão 30>,\n'
     '  "expires_at": "<ISO-8601 UTC com Z obrigatório para action=snooze>",\n'
     '  "reason": "<motivo curto em português>"\n'
     "}}\n"
     "Use scope='host_service' por padrão para aplicar apenas no host e serviço do alerta; "
     "use scope='service' se o usuário pedir em todos os hosts para esse serviço; "
-    "use scope='global' apenas se o usuário pedir explicitamente para todos os serviços."
+    "use scope='global' apenas se o usuário pedir explicitamente para todos os serviços. "
+    "Mantenha apply_to_all_errors=false por padrão (apenas o fingerprint do alerta); "
+    "use apply_to_all_errors=true apenas se o usuário pedir para TODOS os erros do serviço ou globais."
 )
 
 _TRIAGE_PROMPT = (
@@ -117,9 +120,9 @@ def validate_rule_payload(data: Any) -> Optional[dict]:
         if threshold < 1:
             return None
         try:
-            window_minutes = int(data.get("window_minutes") or 5)
+            window_minutes = int(data.get("window_minutes") or 1)
         except (TypeError, ValueError):
-            window_minutes = 5
+            window_minutes = 1
         window_minutes = max(1, window_minutes)
         try:
             raw_cd = data.get("cooldown_minutes")
@@ -134,6 +137,7 @@ def validate_rule_payload(data: Any) -> Optional[dict]:
     return {
         "action": action,
         "scope": scope,
+        "apply_to_all_errors": bool(data.get("apply_to_all_errors", False)),
         "threshold": threshold,
         "window_minutes": window_minutes,
         "cooldown_minutes": cooldown_minutes,

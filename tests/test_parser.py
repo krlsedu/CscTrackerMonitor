@@ -181,6 +181,51 @@ class TestParser(unittest.TestCase):
         self.assertEqual(ev_uv.level, "ERROR")
         self.assertEqual(ev_uv.http_metric.status, 500)
 
+    def test_fingerprint_v2_precision_and_short_hex_path_normalization(self):
+        self.assertEqual(normalize_http_path("/jobs/a1b2c3d4/run"), "/jobs/:hex/run")
+        self.assertEqual(normalize_http_path("/api/feedback/orders"), "/api/feedback/orders")
+        self.assertEqual(normalize_http_path("/deadbeef/check"), "/deadbeef/check")
+
+        # Variable execution data (durations, sizes, emails, query strings, IPv6, short hex) groups together
+        fp_http_1 = compute_fingerprint(
+            "POST /orders/123?tab=1 -> 500 (1.42s)\nUser a1@test.com hex ab12cd34 from 2001:db8::1 used 512MB (85%)"
+        )
+        fp_http_2 = compute_fingerprint(
+            "POST /orders/987?tab=9 -> 500 (5012ms)\nUser b2@other.org hex ef56ab78 from fe80::1 used 1.2GB (91%)"
+        )
+        self.assertEqual(fp_http_1, fp_http_2)
+
+        # Distinct HTTP statuses or distinct messages MUST produce distinct fingerprints
+        fp_http_502 = compute_fingerprint(
+            "POST /orders/987?tab=9 -> 502 (5012ms)\nUser b2@other.org hex ef56ab78 from fe80::1 used 1.2GB (91%)"
+        )
+        fp_http_get = compute_fingerprint(
+            "GET /orders/987?tab=9 -> 500 (5012ms)\nUser b2@other.org hex ef56ab78 from fe80::1 used 1.2GB (91%)"
+        )
+        self.assertNotEqual(fp_http_1, fp_http_502)
+        self.assertNotEqual(fp_http_1, fp_http_get)
+
+        # Multiline Python traceback isolates header + root frame + final exception
+        py_tb_1 = (
+            "ERROR worker: Job failed for req ab12cd34 in 210ms\n"
+            "Traceback (most recent call last):\n"
+            '  File "/app/mid.py", line 10, in wrapper\n'
+            "    return fn(payload={'id': 11})\n"
+            '  File "/app/repo.py", line 88, in save\n'
+            "    conn.execute(sql)\n"
+            "TimeoutError: DB lock on row 44 after 2.1s"
+        )
+        py_tb_2 = (
+            "ERROR worker: Job failed for req ff99ee11 in 950ms\n"
+            "Traceback (most recent call last):\n"
+            '  File "/app/mid.py", line 10, in wrapper\n'
+            "    return fn(payload={'id': 99})\n"
+            '  File "/app/repo.py", line 88, in save\n'
+            "    conn.execute(sql)\n"
+            "TimeoutError: DB lock on row 77 after 5.4s"
+        )
+        self.assertEqual(compute_fingerprint(py_tb_1), compute_fingerprint(py_tb_2))
+
 
 if __name__ == "__main__":
     unittest.main()

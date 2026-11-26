@@ -104,12 +104,16 @@ class MonitorConfig:
     retention_days: int = 30
     max_backfill_hours: int = 24
     multiline_timeout_ms: int = 350
-    max_path_cardinality: int = 200
+    max_path_cardinality: int = 80
+    docker_max_pool_size: int = 64
     http_5xx_as_error: bool = False
     telegram_token: str = ""
     telegram_chat_id: str = ""
+    telegram_noise_chat_id: str = ""
     telegram_allowed_user_ids: FrozenSet[str] = field(default_factory=frozenset)
     telegram_nl_enabled: bool = True
+    noise_ai_enabled: bool = True
+    noise_rate_limit_per_minute: int = 15
     ai_provider: str = "csctracker"
     ai_enabled: bool = True
     ai_url: str = "http://ai-processor:5000/analyze"
@@ -117,9 +121,17 @@ class MonitorConfig:
     ai_timeout_seconds: float = 8.0
     unknown_cooldown_minutes: int = 15
     critical_cooldown_minutes: int = 15
-    known_threshold: int = 3
-    known_window_minutes: int = 5
+    known_threshold: int = 5
+    known_window_minutes: int = 1
     known_cooldown_minutes: int = 30
+    error_threshold: Optional[int] = None
+    error_window_minutes: Optional[int] = None
+    error_cooldown_minutes: Optional[int] = None
+    critical_threshold_ratio: float = 0.10
+    service_rate_limit: int = 3
+    service_rate_window_minutes: int = 10
+    global_rate_limit: int = 10
+    global_rate_window_minutes: int = 10
     anomaly_enabled: bool = True
     anomaly_check_interval_seconds: int = 60
     anomaly_window_minutes: int = 5
@@ -138,6 +150,33 @@ class MonitorConfig:
     anomaly_restart_window_minutes: int = 10
     anomaly_silence_minutes: int = 15
     anomaly_silence_services: Tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        self.error_threshold = (
+            max(1, int(self.known_threshold))
+            if self.error_threshold is None
+            else max(1, int(self.error_threshold))
+        )
+        self.known_threshold = self.error_threshold
+        self.error_window_minutes = (
+            max(1, int(self.known_window_minutes))
+            if self.error_window_minutes is None
+            else max(1, int(self.error_window_minutes))
+        )
+        self.known_window_minutes = self.error_window_minutes
+        self.error_cooldown_minutes = (
+            max(0, int(self.known_cooldown_minutes))
+            if self.error_cooldown_minutes is None
+            else max(0, int(self.error_cooldown_minutes))
+        )
+        self.known_cooldown_minutes = self.error_cooldown_minutes
+        self.critical_threshold_ratio = max(0.01, float(self.critical_threshold_ratio))
+        self.docker_max_pool_size = max(10, int(self.docker_max_pool_size))
+        self.noise_rate_limit_per_minute = max(1, int(self.noise_rate_limit_per_minute))
+        self.service_rate_limit = max(0, int(self.service_rate_limit))
+        self.service_rate_window_minutes = max(1, int(self.service_rate_window_minutes))
+        self.global_rate_limit = max(0, int(self.global_rate_limit))
+        self.global_rate_window_minutes = max(1, int(self.global_rate_window_minutes))
 
     @classmethod
     def from_env(cls, env_file: Optional[str] = None) -> "MonitorConfig":
@@ -161,6 +200,21 @@ class MonitorConfig:
 
         remote_raw = _get_str_env("MONITOR_REMOTE_HOSTS") or _get_str_env(
             "MONITOR_DOCKER_HOSTS"
+        )
+        err_threshold = _get_int_env(
+            "MONITOR_ERROR_THRESHOLD",
+            _get_int_env("MONITOR_KNOWN_THRESHOLD", 5, minimum=1),
+            minimum=1,
+        )
+        err_window = _get_int_env(
+            "MONITOR_ERROR_WINDOW_MINUTES",
+            _get_int_env("MONITOR_KNOWN_WINDOW_MINUTES", 1, minimum=1),
+            minimum=1,
+        )
+        err_cooldown = _get_int_env(
+            "MONITOR_ERROR_COOLDOWN_MINUTES",
+            _get_int_env("MONITOR_KNOWN_COOLDOWN_MINUTES", 30, minimum=0),
+            minimum=0,
         )
         return cls(
             port=_get_int_env("PORT", 5000, minimum=1),
@@ -187,13 +241,21 @@ class MonitorConfig:
                 "MONITOR_MULTILINE_TIMEOUT_MS", 350, minimum=50
             ),
             max_path_cardinality=_get_int_env(
-                "MONITOR_MAX_PATH_CARDINALITY", 200, minimum=10
+                "MONITOR_MAX_PATH_CARDINALITY", 80, minimum=10
+            ),
+            docker_max_pool_size=_get_int_env(
+                "MONITOR_DOCKER_MAX_POOL_SIZE", 64, minimum=10
             ),
             http_5xx_as_error=_get_bool_env("HTTP_5XX_AS_ERROR", False),
             telegram_token=telegram_token,
             telegram_chat_id=_get_str_env("TELEGRAM_MONITOR_CHAT_ID"),
+            telegram_noise_chat_id=_get_str_env("TELEGRAM_NOISE_CHAT_ID"),
             telegram_allowed_user_ids=_get_csv_set("TELEGRAM_ALLOWED_USER_IDS"),
             telegram_nl_enabled=_get_bool_env("TELEGRAM_NL_ENABLED", True),
+            noise_ai_enabled=_get_bool_env("MONITOR_NOISE_AI_ENABLED", True),
+            noise_rate_limit_per_minute=_get_int_env(
+                "MONITOR_NOISE_RATE_LIMIT_PER_MIN", 15, minimum=1
+            ),
             ai_provider=_get_str_env("AI_PROVIDER", "csctracker").lower(),
             ai_enabled=_get_bool_env("AI_ENABLED", True),
             ai_url=ai_url,
@@ -205,12 +267,24 @@ class MonitorConfig:
             critical_cooldown_minutes=_get_int_env(
                 "MONITOR_CRITICAL_COOLDOWN_MINUTES", 15, minimum=0
             ),
-            known_threshold=_get_int_env("MONITOR_KNOWN_THRESHOLD", 3, minimum=1),
-            known_window_minutes=_get_int_env(
-                "MONITOR_KNOWN_WINDOW_MINUTES", 5, minimum=1
+            known_threshold=err_threshold,
+            known_window_minutes=err_window,
+            known_cooldown_minutes=err_cooldown,
+            error_threshold=err_threshold,
+            error_window_minutes=err_window,
+            error_cooldown_minutes=err_cooldown,
+            critical_threshold_ratio=_get_float_env(
+                "MONITOR_CRITICAL_THRESHOLD_RATIO", 0.10, minimum=0.01
             ),
-            known_cooldown_minutes=_get_int_env(
-                "MONITOR_KNOWN_COOLDOWN_MINUTES", 30, minimum=0
+            service_rate_limit=_get_int_env(
+                "MONITOR_SERVICE_RATE_LIMIT", 3, minimum=0
+            ),
+            service_rate_window_minutes=_get_int_env(
+                "MONITOR_SERVICE_RATE_WINDOW_MINUTES", 10, minimum=1
+            ),
+            global_rate_limit=_get_int_env("MONITOR_GLOBAL_RATE_LIMIT", 10, minimum=0),
+            global_rate_window_minutes=_get_int_env(
+                "MONITOR_GLOBAL_RATE_WINDOW_MINUTES", 10, minimum=1
             ),
             anomaly_enabled=_get_bool_env("ANOMALY_ENABLED", True),
             anomaly_check_interval_seconds=_get_int_env(

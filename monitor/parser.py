@@ -14,7 +14,9 @@ _DURATION_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(ns|us|µs|ms|s|m|h)?\s*
 _UUID_SEG_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
-_HEX_SEG_RE = re.compile(r"^(?:0x[0-9a-fA-F]+|(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{16,})$")
+_HEX_SEG_RE = re.compile(
+    r"^(?:0x[0-9a-fA-F]+|(?=[0-9a-fA-F]*[a-fA-F])(?=[0-9a-fA-F]*\d)[0-9a-fA-F]{8,}|(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{16,})$"
+)
 _INT_SEG_RE = re.compile(r"^\d+$")
 
 _LEVEL_MAP = {
@@ -164,11 +166,54 @@ _NORM_PATTERNS = (
         ),
         "<UUID>",
     ),
+    (
+        re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
+        "<EMAIL>",
+    ),
+    (re.compile(r"(?<=[A-Za-z0-9_/-])\?[^\s\"'<>)\]}]+"), "?<QS>"),
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9_:])(?:"
+            r"(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|"
+            r"(?:[0-9a-fA-F]{1,4}:){1,7}:(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4})*)?|"
+            r"::(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4})*)?"
+            r")(?![A-Za-z0-9_:])"
+        ),
+        "<IP>",
+    ),
     (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b"), "<IP>"),
     (re.compile(r"\b0x[0-9a-fA-F]+\b"), "<HEX>"),
+    (
+        re.compile(r"\b(?=[0-9a-fA-F]*[a-fA-F])(?=[0-9a-fA-F]*\d)[0-9a-fA-F]{8,}\b"),
+        "<HEX>",
+    ),
     (re.compile(r"\b(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{16,}\b"), "<HEX>"),
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9_])\d+(?:\.\d+)?\s*(?:ns|us|µs|ms|s|m|h)\b",
+            re.IGNORECASE,
+        ),
+        "<DUR>",
+    ),
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9_])\d+(?:\.\d+)?\s*(?:tb|gb|mb|kb|b|req/s|rps|%)(?![A-Za-z0-9_])",
+            re.IGNORECASE,
+        ),
+        "<SIZE>",
+    ),
     (re.compile(r"\b\d+(?:\.\d+)?\b"), "<NUM>"),
 )
+
+_HTTP_SUMMARY_LINE_RE = re.compile(
+    r"\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+([^\s]+)\s+->\s+(\d{3})(?:\s*\([^)\r\n]*\))?",
+    re.IGNORECASE,
+)
+_HTTP_STATUS_MARKER_RE = re.compile(r"__HTTP_STATUS_(\d{3})__")
+_PY_FILE_FRAME_RE = re.compile(r'^\s*File\s+"[^"]+",\s+line\s+\d+')
+_JAVA_AT_FRAME_RE = re.compile(r"^\s*at\s+[\w.$<>]+\(")
+_CAUSED_BY_RE = re.compile(r"^\s*Caused by:\s*")
+_EXC_LINE_RE = re.compile(r"^\s*[A-Za-z_][A-Za-z0-9_.]*(?:Exception|Error)\b")
 
 
 @dataclass
@@ -519,13 +564,74 @@ def normalize_log_text(text: str) -> str:
     if not text:
         return ""
     result = str(text)
+    result = _HTTP_SUMMARY_LINE_RE.sub(
+        lambda m: (
+            f"{m.group(1).upper()} {normalize_http_path(m.group(2))} "
+            f"-> __HTTP_STATUS_{m.group(3)}__"
+        ),
+        result,
+    )
+    result = _ACCESS_LOG_RE.sub(
+        lambda m: (
+            f'"{m.group(1).upper()} {normalize_http_path(m.group(2))} HTTP/1.1" '
+            f"__HTTP_STATUS_{m.group(3)}__"
+        ),
+        result,
+    )
     for pattern, placeholder in _NORM_PATTERNS:
         result = pattern.sub(placeholder, result)
+    result = _HTTP_STATUS_MARKER_RE.sub(r"HTTP_\1", result)
     return re.sub(r"\s+", " ", result).strip()
 
 
+def _extract_fingerprint_signature(message: str) -> str:
+    lines = [ln.strip() for ln in str(message or "").splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    is_stack = len(lines) > 1 and any(
+        "Traceback (most recent call last):" in ln
+        or _PY_FILE_FRAME_RE.match(ln)
+        or _JAVA_AT_FRAME_RE.match(ln)
+        or _CAUSED_BY_RE.match(ln)
+        for ln in lines
+    )
+    if not is_stack:
+        return "\n".join(lines)[:800]
+
+    sig_parts: List[str] = [lines[0]]
+    py_frames = [ln for ln in lines if _PY_FILE_FRAME_RE.match(ln)]
+    java_frames = [ln for ln in lines if _JAVA_AT_FRAME_RE.match(ln)]
+    caused_by = [ln for ln in lines if _CAUSED_BY_RE.match(ln)]
+    exc_lines = [
+        ln
+        for ln in lines[1:]
+        if _EXC_LINE_RE.match(ln) and not _CAUSED_BY_RE.match(ln)
+    ]
+
+    if py_frames:
+        sig_parts.append(py_frames[-1])
+        tail = lines[-1]
+        if not _PY_FILE_FRAME_RE.match(tail):
+            sig_parts.append(tail)
+    else:
+        if exc_lines:
+            sig_parts.append(exc_lines[0])
+        if java_frames:
+            sig_parts.append(java_frames[0])
+        sig_parts.extend(caused_by)
+
+    deduped: List[str] = []
+    seen = set()
+    for part in sig_parts:
+        if part not in seen:
+            seen.add(part)
+            deduped.append(part)
+    return "\n".join(deduped)[:800]
+
+
 def compute_fingerprint(message: str) -> str:
-    norm = normalize_log_text(message or "")
+    sig = _extract_fingerprint_signature(message or "")
+    norm = normalize_log_text(sig)
     digest = hashlib.sha256(norm.encode("utf-8", errors="replace")).hexdigest()[:12]
     return f"fp:{digest}"
 

@@ -19,6 +19,7 @@ class TestTelegramBot(unittest.TestCase):
             db_path=self.db_path,
             telegram_token="tg-token",
             telegram_chat_id="-100123",
+            telegram_noise_chat_id="-100888",
             telegram_allowed_user_ids=frozenset({"42"}),
             telegram_nl_enabled=True,
         )
@@ -179,6 +180,64 @@ class TestTelegramBot(unittest.TestCase):
         self.ai_mock.answer_stats_question.assert_called_once()
         snapshot_arg = self.ai_mock.answer_stats_question.call_args[0][1]
         self.assertIn("fp:abcd1234", snapshot_arg)
+
+    def test_threshold_command_wildcard_rules_and_noise_group_auth(self):
+        # /threshold overview without args (zero AI)
+        overview = self.bot.process_message(
+            {"chat": {"id": -100123}, "from": {"id": 42}, "text": "/threshold"}
+        )
+        self.assertIn("5x em 1m", overview)
+        self.assertIn("<b>CRITICAL (10%):</b> 1x", overview)
+
+        # Configure global, service wildcard, and specific fp thresholds from noise chat too!
+        r_glob = self.bot.process_message(
+            {"chat": {"id": -100888}, "from": {"id": 42}, "text": "/threshold global 20 2 15"}
+        )
+        self.assertIn("20x em 2m", r_glob)
+        self.assertIn("CRITICAL=2x", r_glob)
+
+        r_svc = self.bot.process_message(
+            {"chat": {"id": -100888}, "from": {"id": 42}, "text": "/threshold auth-java 30 5"}
+        )
+        self.assertIn("auth-java", r_svc)
+        self.assertIn("CRITICAL=3x", r_svc)
+
+        rules_reply = self.bot.process_message(
+            {"chat": {"id": -100123}, "from": {"id": 42}, "text": "/regras"}
+        )
+        self.assertIn("[todos:*]", rules_reply)
+        self.ai_mock.assert_not_called()
+
+        # Reply from noise chat with apply_to_all_errors=True creates wildcard rule '*'
+        self.ai_mock.parse_rule_command.return_value = {
+            "action": "threshold",
+            "scope": "service",
+            "apply_to_all_errors": True,
+            "threshold": 10,
+            "window_minutes": 1,
+            "cooldown_minutes": 20,
+            "expires_at": None,
+            "reason": "ajuste geral no serviço",
+        }
+        reply_noise = self.bot.process_message(
+            {
+                "chat": {"id": -100888},
+                "from": {"id": 42},
+                "text": "só avisa qualquer erro desse serviço se der 10x em 1 min",
+                "reply_to_message": {
+                    "text": "🆕 [1º Registro] ⚠️ ERROR\n🔖 fp:feed123456 | svc:CscTrackerBff | host:VPS"
+                },
+            }
+        )
+        self.assertIn("<code>*</code>", reply_noise)
+        eff = self.storage.get_effective_rule("CscTrackerBff", "fp:anyother12")
+        self.assertEqual(eff["threshold"], 10)
+
+        # Reset threshold
+        reset_reply = self.bot.process_message(
+            {"chat": {"id": -100123}, "from": {"id": 42}, "text": "/threshold reset auth-java"}
+        )
+        self.assertIn("Threshold removido", reset_reply)
 
 
 if __name__ == "__main__":

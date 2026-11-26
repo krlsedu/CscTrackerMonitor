@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import gzip
 import os
 import tempfile
 import unittest
@@ -31,9 +32,17 @@ class TestAppStarter(unittest.TestCase):
 
         metrics_resp = client.get("/metrics")
         self.assertEqual(metrics_resp.status_code, 200)
+        self.assertNotIn("Content-Encoding", metrics_resp.headers)
         body = metrics_resp.data.decode("utf-8")
         self.assertIn("monitor_logs_total", body)
         self.assertIn("monitor_http_request_duration_seconds", body)
+
+        gz_resp = client.get("/metrics", headers={"Accept-Encoding": "gzip, deflate"})
+        self.assertEqual(gz_resp.status_code, 200)
+        self.assertEqual(gz_resp.headers.get("Content-Encoding"), "gzip")
+        gz_body = gzip.decompress(gz_resp.data).decode("utf-8")
+        self.assertIn("monitor_logs_total", gz_body)
+        self.assertLess(len(gz_resp.data), len(metrics_resp.data))
 
     def test_start_background_services_registers_shutdown_hook(self):
         with tempfile.TemporaryDirectory() as tmpdir:
