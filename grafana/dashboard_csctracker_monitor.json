@@ -538,10 +538,16 @@
         "legend": {
           "displayMode": "table",
           "placement": "bottom",
+          "showLegend": true,
           "calcs": [
+            "lastNotNull",
             "mean",
+            "median",
+            "min",
             "max"
-          ]
+          ],
+          "sortBy": "Last",
+          "sortDesc": true
         },
         "tooltip": {
           "mode": "multi",
@@ -598,10 +604,16 @@
         "legend": {
           "displayMode": "table",
           "placement": "bottom",
+          "showLegend": true,
           "calcs": [
-            "sum",
+            "lastNotNull",
+            "mean",
+            "median",
+            "min",
             "max"
-          ]
+          ],
+          "sortBy": "Last",
+          "sortDesc": true
         },
         "tooltip": {
           "mode": "multi",
@@ -666,10 +678,16 @@
         "legend": {
           "displayMode": "table",
           "placement": "bottom",
+          "showLegend": true,
           "calcs": [
+            "lastNotNull",
             "mean",
+            "median",
+            "min",
             "max"
-          ]
+          ],
+          "sortBy": "Last",
+          "sortDesc": true
         },
         "tooltip": {
           "mode": "multi",
@@ -722,10 +740,16 @@
         "legend": {
           "displayMode": "table",
           "placement": "bottom",
+          "showLegend": true,
           "calcs": [
+            "lastNotNull",
             "mean",
+            "median",
+            "min",
             "max"
-          ]
+          ],
+          "sortBy": "Last",
+          "sortDesc": true
         },
         "tooltip": {
           "mode": "multi",
@@ -1006,9 +1030,16 @@
         "legend": {
           "displayMode": "table",
           "placement": "bottom",
+          "showLegend": true,
           "calcs": [
-            "sum"
-          ]
+            "lastNotNull",
+            "mean",
+            "median",
+            "min",
+            "max"
+          ],
+          "sortBy": "Last",
+          "sortDesc": true
         },
         "tooltip": {
           "mode": "multi",
@@ -1066,9 +1097,16 @@
         "legend": {
           "displayMode": "table",
           "placement": "bottom",
+          "showLegend": true,
           "calcs": [
-            "sum"
-          ]
+            "lastNotNull",
+            "mean",
+            "median",
+            "min",
+            "max"
+          ],
+          "sortBy": "Last",
+          "sortDesc": true
         },
         "tooltip": {
           "mode": "multi",
@@ -1126,9 +1164,16 @@
         "legend": {
           "displayMode": "table",
           "placement": "bottom",
+          "showLegend": true,
           "calcs": [
-            "sum"
-          ]
+            "lastNotNull",
+            "mean",
+            "median",
+            "min",
+            "max"
+          ],
+          "sortBy": "Last",
+          "sortDesc": true
         },
         "tooltip": {
           "mode": "multi",
