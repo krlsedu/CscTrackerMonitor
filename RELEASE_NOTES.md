@@ -1,13 +1,14 @@
-Release Notes - v26.48.012
+Release Notes - v26.48.013
 
-Abaixo estão as notas de atualização para a versão v26.48.012. Esta versão tem como objetivo principal aprimorar a resiliência operacional e a observabilidade do sistema, promovendo a otimização da exposição do endpoint de métricas e uma expressiva redução de ruído no envio de alertas. Foram implementadas melhorias substanciais no motor de alertas, na persistência de dados e nos parsers de monitoramento, acompanhadas de ampla cobertura de testes para assegurar maior precisão e estabilidade na triagem de incidentes.
+Abaixo estão as notas de atualização para a versão v26.48.013. Esta versão introduz aprimoramentos robustos no pipeline de monitoramento e detecção de anomalias, implementando o cálculo de métricas de percentil 99 (p99) acompanhado de política de escalonamento quintuplicado (5x) para mitigação de falsos positivos e maior sensibilidade operacional. Além disso, traz melhorias substanciais na observabilidade por meio da padronização das legendas nos painéis do Grafana, garantindo visualização consistente e ágil para o time de operações.
 
 ## 🚀 Features
-* **Observabilidade e Gestão de Alertas:** Implementação de mecanismos avançados de filtragem e otimização para o endpoint `/metrics`, acompanhados de uma reestruturação abrangente no motor de alertas e no sistema de persistência de dados. A iniciativa foi motivada pela necessidade crítica de mitigar a fadiga de alertas e diminuir a sobrecarga causada por notificações redundantes ou ruidosas, além de garantir maior eficiência na coleta de telemetria. Com a evolução dos analisadores (`parser.py`), do provedor de IA e dos componentes de despacho via Telegram, o monitoramento ganha maior precisão no processamento de eventos do Docker e na entrega de métricas limpas, aumentando significativamente a assertividade da equipe técnica durante a resposta a incidentes (`monitor/alert_engine.py`).
-  * *Commit: `df8ed3d` | Autor: @krlsedu*
+* **Monitoramento e Detecção de Anomalias:** Implementação do suporte ao percentil 99 (p99) e introdução de regra de escalonamento 5x no motor de anomalias e alertas, abrangendo novas diretrizes de configuração, persistência dedicada em storage e ampla cobertura de testes unitários. A motivação técnica foi aumentar a precisão na detecção de desvios extremos de latência e comportamento fora do padrão em caudas longas sem disparar alarmes indevidos em oscilações transitórias. O impacto prático é uma observabilidade refinada e maior resiliência na esteira de alertas operacionais (`monitor/anomaly_detector.py`).
+  * *Commit: `34ca289` | Autor: @krlsedu*
 
 ## 🐛 Fixes
 *(Nenhuma alteração desta categoria nesta versão)*
 
 ## 🔧 Chore
-*(Nenhuma alteração desta categoria nesta versão)*
+* **Dashboards e Observabilidade:** Padronização e enriquecimento das legendas dos painéis do Grafana para métricas do monitor CSCTracker. A alteração visa eliminar ambiguidades de identificação entre séries temporais correlacionadas e manter alinhamento estético-operacional com as convenções de observabilidade da equipe. O impacto direto é a melhora na legibilidade dos gráficos e a redução do tempo de resposta (MTTD/MTTR) durante a análise e triagem de incidentes (`grafana/dashboard_csctracker_monitor.json`).
+  * *Commit: `66040ce` | Autor: @krlsedu*
