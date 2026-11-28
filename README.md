@@ -308,8 +308,18 @@ python -B -m unittest discover -s tests -v
 
 ---
 
+## Documentation (GitHub Wiki)
+
+Extended guides are available on the **[CscTrackerMonitor Wiki](https://github.com/krlsedu/CscTrackerMonitor/wiki)**:
+- [Architecture](https://github.com/krlsedu/CscTrackerMonitor/wiki/Architecture) · [Installation & Configuration](https://github.com/krlsedu/CscTrackerMonitor/wiki/Installation-and-Configuration) · [Log Parsing & Metrics](https://github.com/krlsedu/CscTrackerMonitor/wiki/Log-Parsing-and-Metrics)
+- [Anomaly Detection](https://github.com/krlsedu/CscTrackerMonitor/wiki/Anomaly-Detection) · [Telegram Bot Commands](https://github.com/krlsedu/CscTrackerMonitor/wiki/Telegram-Bot-Commands) · [AI Providers](https://github.com/krlsedu/CscTrackerMonitor/wiki/AI-Providers)
+- [Grafana & Prometheus](https://github.com/krlsedu/CscTrackerMonitor/wiki/Grafana-and-Prometheus) · [Security & DLP](https://github.com/krlsedu/CscTrackerMonitor/wiki/Security-and-DLP)
+
+---
+
 ## Community & Governance
 
+- [GitHub Wiki](https://github.com/krlsedu/CscTrackerMonitor/wiki)
 - [Contributing Guide](CONTRIBUTING.md)
 - [Code of Conduct](CODE_OF_CONDUCT.md)
 - [Security Policy](SECURITY.md)
