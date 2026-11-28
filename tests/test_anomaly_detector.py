@@ -390,6 +390,242 @@ class TestAnomalyDetector(unittest.TestCase):
             self.assertEqual(mock_post.call_args.kwargs["json"]["chat_id"], "-100999")
             self.assertIn("LOOP/SPIKE SEVERO", mock_post.call_args.kwargs["json"]["text"])
 
+    def test_http_volume_spike_floor_consecutive_and_severe_5x(self):
+        now = datetime(2026, 11, 26, 15, 0, 0, tzinfo=timezone.utc)
+        app, svc = "PublicApi", "api"
+        # Baseline 1 req/5m -> 40 minutes 25h ago with 1 req every 5m
+        base_start = now - timedelta(hours=25)
+        for i in range(40):
+            ts = base_start + timedelta(minutes=i)
+            self.storage.record_log(ts, app, "api-1", "INFO", service_name=svc)
+            if i % 5 == 0:
+                self.storage.record_http(ts, app, HttpMetric("GET", "/health", 200, 0.05), service_name=svc)
+
+        cfg = MonitorConfig(
+            **{
+                **self.config.__dict__,
+                "telegram_noise_chat_id": "-100888",
+                "anomaly_http_volume_floor": 150,
+                "anomaly_http_volume_consecutive": 2,
+                "anomaly_escalation_factor": 5.0,
+            }
+        )
+        engine = AlertEngine(cfg, self.storage, NullAIProvider(), metrics=self.metrics, async_dispatch=False)
+        detector = AnomalyDetector(cfg, self.storage, engine, metrics=self.metrics, boot_ts=now - timedelta(days=2))
+
+        with patch("monitor.alert_engine.requests.post") as mock_post:
+            mock_post.return_value = MagicMock(status_code=200)
+            # 1 -> 6 reqs in 5m is absorbed by floor=150 across 2 cycles
+            for m in (0, 5):
+                t_ok = now + timedelta(minutes=m)
+                for _ in range(6):
+                    self.storage.record_http(t_ok - timedelta(minutes=1), app, HttpMetric("GET", "/items", 200, 0.05), service_name=svc)
+                self.assertEqual(detector.evaluate_once(now_utc=t_ok, now_mono=10.0 + m), [])
+
+            # Cycle 1 at 200 reqs -> suppressed (consecutive=1 < 2)
+            t1 = now + timedelta(minutes=10)
+            for _ in range(200):
+                self.storage.record_http(t1 - timedelta(minutes=1), app, HttpMetric("POST", "/checkout", 200, 0.1), service_name=svc)
+            self.assertEqual(detector.evaluate_once(now_utc=t1, now_mono=100.0), [])
+
+            # Cycle 2 at 200 reqs -> WARNING to muted group with top endpoint
+            t2 = now + timedelta(minutes=15)
+            for _ in range(200):
+                self.storage.record_http(t2 - timedelta(minutes=1), app, HttpMetric("POST", "/checkout", 200, 0.1), service_name=svc)
+            res = detector.evaluate_once(now_utc=t2, now_mono=160.0)
+            self.assertEqual([a["type"] for a in res], ["http_volume_spike"])
+            self.assertEqual(res[0]["level"], "WARNING")
+            self.assertEqual(mock_post.call_args.kwargs["json"]["chat_id"], "-100888")
+            self.assertIn("endpoint mais acessado: POST /checkout", res[0]["summary"])
+
+            # 1 -> 1000 reqs (>= 150 * 5 = 750) sustained for 2 cycles -> ERROR to main group
+            t3 = now + timedelta(minutes=20)
+            t4 = now + timedelta(minutes=25)
+            for tc in (t3, t4):
+                for _ in range(1000):
+                    self.storage.record_http(tc - timedelta(minutes=1), app, HttpMetric("POST", "/checkout", 200, 0.1), service_name=svc)
+            self.assertEqual(detector.evaluate_once(now_utc=t3, now_mono=220.0), [])
+            res_sev = detector.evaluate_once(now_utc=t4, now_mono=280.0)
+            self.assertEqual([a["type"] for a in res_sev], ["http_volume_spike_severe"])
+            self.assertEqual(res_sev[0]["level"], "ERROR")
+            self.assertEqual(mock_post.call_args.kwargs["json"]["chat_id"], "-100999")
+
+    def test_http_endpoint_latency_catches_diluted_route_and_deduplicates_service_alert(self):
+        now = datetime(2026, 11, 26, 15, 0, 0, tzinfo=timezone.utc)
+        app, svc = "CscTrackerRepository", "repository"
+        base_start = now - timedelta(hours=25)
+        for i in range(40):
+            ts = base_start + timedelta(minutes=i)
+            self.storage.record_log(ts, app, "repo-1", "INFO", service_name=svc)
+            for _ in range(2):
+                self.storage.record_http(ts, app, HttpMetric("GET", "/fast", 200, 0.05), service_name=svc)
+            if i < 10:
+                self.storage.record_http(ts, app, HttpMetric("GET", "/slow-report", 200, 0.2), service_name=svc)
+                self.storage.record_http(ts, app, HttpMetric("GET", "/rare-slow", 200, 0.2), service_name=svc)
+
+        # Dilute service average (~0.33s < 2.0s) using 100 fast requests, while /slow-report (6 reqs) averages 4.0s
+        # and /rare-slow has only 3 reqs (< 5 min) so it must not fire.
+        for _ in range(100):
+            self.storage.record_http(now - timedelta(minutes=1), app, HttpMetric("GET", "/fast", 200, 0.05), service_name=svc)
+        for _ in range(6):
+            self.storage.record_http(now - timedelta(minutes=1), app, HttpMetric("GET", "/slow-report", 200, 4.0), service_name=svc)
+        for _ in range(3):
+            self.storage.record_http(now - timedelta(minutes=1), app, HttpMetric("GET", "/rare-slow", 200, 6.0), service_name=svc)
+
+        cfg = MonitorConfig(
+            **{
+                **self.config.__dict__,
+                "telegram_noise_chat_id": "-100888",
+                "anomaly_http_endpoint_min_requests": 5,
+                "anomaly_endpoint_latency_floor_seconds": 3.0,
+                "anomaly_escalation_factor": 5.0,
+            }
+        )
+        engine = AlertEngine(cfg, self.storage, NullAIProvider(), metrics=self.metrics, async_dispatch=False)
+        detector = AnomalyDetector(cfg, self.storage, engine, metrics=self.metrics, boot_ts=now - timedelta(days=2))
+
+        with patch("monitor.alert_engine.requests.post") as mock_post:
+            mock_post.return_value = MagicMock(status_code=200)
+            res = detector.evaluate_once(now_utc=now, now_mono=100.0)
+            self.assertEqual([a["type"] for a in res], ["http_endpoint_latency"])
+            self.assertEqual(res[0]["level"], "WARNING")
+            self.assertIn("GET /slow-report", res[0]["summary"])
+            self.assertEqual(mock_post.call_args.kwargs["json"]["chat_id"], "-100888")
+
+            # Route-level fingerprint differs from other routes
+            fp_other = compute_anomaly_fingerprint("http_endpoint_latency", app, svc, extra="GET:/other")
+            self.assertNotEqual(res[0]["fingerprint"], fp_other)
+
+            # Next window: /slow-report jumps to 16.0s (>= 3.0 * 5 = 15.0s) while service avg stays ~0.9s -> severe to main!
+            t2 = now + timedelta(minutes=5)
+            for _ in range(100):
+                self.storage.record_http(t2 - timedelta(minutes=1), app, HttpMetric("GET", "/fast", 200, 0.05), service_name=svc)
+            for _ in range(6):
+                self.storage.record_http(t2 - timedelta(minutes=1), app, HttpMetric("GET", "/slow-report", 200, 16.0), service_name=svc)
+            res_sev = detector.evaluate_once(now_utc=t2, now_mono=160.0)
+            self.assertEqual([a["type"] for a in res_sev], ["http_endpoint_latency_severe"])
+            self.assertEqual(res_sev[0]["level"], "ERROR")
+            self.assertEqual(mock_post.call_args.kwargs["json"]["chat_id"], "-100999")
+
+            # Window where service-wide http_latency ALSO triggers -> suppress duplicate WARNING http_endpoint_latency
+            t3 = now + timedelta(minutes=10)
+            for _ in range(20):
+                self.storage.record_http(t3 - timedelta(minutes=1), app, HttpMetric("GET", "/slow-report", 200, 4.0), service_name=svc)
+            res_dedup = detector.evaluate_once(now_utc=t3, now_mono=5000.0)
+            types_dedup = {a["type"] for a in res_dedup}
+            self.assertIn("http_latency", types_dedup)
+            self.assertNotIn("http_endpoint_latency", types_dedup)
+
+    def test_http_volume_drop_weekday_vs_weekend_p05_guard_and_severe_zero(self):
+        # 2026-11-26 15:00Z is Thursday; 2026-11-28 15:00Z is Saturday
+        thu_now = datetime(2026, 11, 26, 15, 0, 0, tzinfo=timezone.utc)
+        sat_now = datetime(2026, 11, 28, 15, 0, 0, tzinfo=timezone.utc)
+
+        # Seed weekday baseline across two 5m blocks:
+        # 1) BffApp/bff: steady 20 req/min (100 reqs/5m), p05 > 0
+        # 2) CronApi/cronapi: has empty windows (p05 == 0) -> must NEVER trigger drop
+        for hours_ago in (24, 48):
+            base_start = thu_now - timedelta(hours=hours_ago)
+            for i in range(40):
+                ts = base_start + timedelta(minutes=i)
+                self.storage.record_log(ts, "BffApp", "bff-1", "INFO", service_name="bff")
+                for _ in range(20):
+                    self.storage.record_http(ts, "BffApp", HttpMetric("GET", "/home", 200, 0.05), service_name="bff")
+                # CronApi only receives HTTP during the first 10 minutes -> remaining 30 minutes give p05=0 windows
+                if i < 10:
+                    for _ in range(20):
+                        self.storage.record_http(ts, "CronApi", HttpMetric("GET", "/tick", 200, 0.05), service_name="cronapi")
+
+        containers = [
+            {
+                "container_id": "c-bff",
+                "container_name": "bff-1",
+                "service_name": "bff",
+                "app_name": "BffApp",
+                "host_name": "VPS",
+                "host_online": True,
+                "attached_at": thu_now - timedelta(days=5),
+                "anomaly_opt_out": False,
+            },
+            {
+                "container_id": "c-cron",
+                "container_name": "cronapi-1",
+                "service_name": "cronapi",
+                "app_name": "CronApi",
+                "host_name": "VPS",
+                "host_online": True,
+                "attached_at": thu_now - timedelta(days=5),
+                "anomaly_opt_out": False,
+            },
+        ]
+
+        cfg = MonitorConfig(
+            **{
+                **self.config.__dict__,
+                "telegram_noise_chat_id": "-100888",
+                "anomaly_http_drop_baseline_floor": 50,
+                "anomaly_http_drop_ratio": 0.20,
+                "anomaly_http_drop_severe_ratio": 0.05,
+                "anomaly_http_drop_consecutive": 3,
+                "anomaly_http_drop_severe_consecutive": 10,
+            }
+        )
+        engine = AlertEngine(cfg, self.storage, NullAIProvider(), metrics=self.metrics, async_dispatch=False)
+        detector = AnomalyDetector(
+            cfg,
+            self.storage,
+            engine,
+            metrics=self.metrics,
+            get_containers_info=lambda: containers,
+            boot_ts=thu_now - timedelta(days=5),
+        )
+
+        with patch("monitor.alert_engine.requests.post") as mock_post:
+            mock_post.return_value = MagicMock(status_code=200)
+
+            # Saturday with 0 traffic & no weekend baseline -> must NOT alert
+            self.assertEqual(detector.evaluate_once(now_utc=sat_now, now_mono=10.0), [])
+
+            # Offline host -> must NOT alert even on Thursday
+            containers[0]["host_online"] = False
+            self.assertEqual(detector.evaluate_once(now_utc=thu_now, now_mono=20.0), [])
+            containers[0]["host_online"] = True
+
+            # Thursday: 10 reqs/5m (90% drop, <= 20% of 100 and <= p05=100) for cycles 1 & 2 -> suppressed
+            for cycle in (0, 5):
+                t_c = thu_now + timedelta(minutes=cycle)
+                for _ in range(10):
+                    self.storage.record_http(t_c - timedelta(minutes=1), "BffApp", HttpMetric("GET", "/home", 200, 0.05), service_name="bff")
+                self.assertEqual(detector.evaluate_once(now_utc=t_c, now_mono=100.0 + cycle * 10), [])
+
+            # Cycle 3 -> WARNING http_volume_drop to muted group (CronApi stays silent due to p05 == 0)
+            t_c3 = thu_now + timedelta(minutes=10)
+            for _ in range(10):
+                self.storage.record_http(t_c3 - timedelta(minutes=1), "BffApp", HttpMetric("GET", "/home", 200, 0.05), service_name="bff")
+            res_drop = detector.evaluate_once(now_utc=t_c3, now_mono=200.0)
+            self.assertEqual([a["type"] for a in res_drop], ["http_volume_drop"])
+            self.assertEqual(res_drop[0]["service_name"], "bff")
+            self.assertEqual(res_drop[0]["level"], "WARNING")
+            self.assertEqual(mock_post.call_args.kwargs["json"]["chat_id"], "-100888")
+
+            # Reset streak via normal traffic, then drop to 0 reqs across 10 consecutive cycles -> severe ERROR to main!
+            t_ok = thu_now + timedelta(minutes=15)
+            for _ in range(90):
+                self.storage.record_http(t_ok - timedelta(minutes=1), "BffApp", HttpMetric("GET", "/home", 200, 0.05), service_name="bff")
+            self.assertEqual(detector.evaluate_once(now_utc=t_ok, now_mono=250.0), [])
+
+            res_sev = []
+            for step in range(1, 11):
+                t_zero = thu_now + timedelta(minutes=15 + step * 5)
+                res_sev = detector.evaluate_once(now_utc=t_zero, now_mono=300.0 + step * 60.0)
+                if step < 10:
+                    # http_volume_drop WARNING stays in 30m cooldown until severe breaks through at step 10
+                    self.assertEqual(res_sev, [])
+
+            self.assertEqual([a["type"] for a in res_sev], ["http_volume_drop_severe"])
+            self.assertEqual(res_sev[0]["level"], "ERROR")
+            self.assertEqual(mock_post.call_args.kwargs["json"]["chat_id"], "-100999")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -20,10 +20,12 @@ def _stderr(msg: str) -> None:
 
 
 def compute_anomaly_fingerprint(
-    anomaly_type: str, app_name: str, service_name: str = ""
+    anomaly_type: str, app_name: str, service_name: str = "", extra: str = ""
 ) -> str:
     svc = (service_name or app_name).strip()
     key = f"anomalia:{anomaly_type}:{app_name}:{svc}"
+    if extra:
+        key = f"{key}:{extra}"
     digest = hashlib.sha256(key.encode("utf-8", errors="replace")).hexdigest()[:12]
     return f"fp:{digest}"
 
@@ -57,6 +59,10 @@ class AnomalyDetector:
         self._metric_cooldown_until: Dict[Tuple[str, str, str, str], float] = {}
         self._log_spike_streaks: Dict[Tuple[str, str, str], int] = {}
         self._log_spike_severe_streaks: Dict[Tuple[str, str, str], int] = {}
+        self._http_vol_spike_streaks: Dict[Tuple[str, str, str], int] = {}
+        self._http_vol_spike_severe_streaks: Dict[Tuple[str, str, str], int] = {}
+        self._http_vol_drop_streaks: Dict[Tuple[str, str, str], int] = {}
+        self._http_vol_drop_severe_streaks: Dict[Tuple[str, str, str], int] = {}
 
     def get_recent_anomalies(self) -> List[dict]:
         with self._lock:
@@ -99,10 +105,11 @@ class AnomalyDetector:
         now_mono: float,
         container_name: str = "",
         host_name: str = "",
+        fp_extra: str = "",
     ) -> Optional[dict]:
         host = (host_name or self.config.host_name or "VPS").strip()
         svc = (service_name or app_name).strip()
-        fp = compute_anomaly_fingerprint(anomaly_type, app_name, svc)
+        fp = compute_anomaly_fingerprint(anomaly_type, app_name, svc, extra=fp_extra)
 
         alerted = self.alert_engine.handle_anomaly_alert(
             app_name=app_name,
@@ -319,7 +326,7 @@ class AnomalyDetector:
                     self._log_spike_streaks.pop(k, None)
                     self._log_spike_severe_streaks.pop(k, None)
 
-        # 3. HTTP Latency & Error Rate Degradation
+        # 3. HTTP Volume Spikes, Latency & Error Rate Degradation
         http_rows = self.storage.get_http_window_and_baseline(
             now_utc=now,
             window_minutes=win_min,
@@ -328,6 +335,10 @@ class AnomalyDetector:
         min_reqs = self.config.anomaly_http_min_requests
         esc_factor = self.config.anomaly_escalation_factor
         peak_factor = self.config.anomaly_peak_factor
+        vol_consec_req = max(1, self.config.anomaly_http_volume_consecutive)
+        seen_http_vol_keys = set()
+        service_latency_level: Dict[Tuple[str, str, str], str] = {}
+
         for row in http_rows:
             h_name = str(row.get("host_name") or default_host)
             app = row["app_name"]
@@ -336,6 +347,80 @@ class AnomalyDetector:
                 continue
 
             reqs = row["recent_reqs"]
+
+            if warmed_up and int(row.get("baseline_minutes", 0) or 0) >= max(30, win_min):
+                s_key = (h_name, app, svc)
+                seen_http_vol_keys.add(s_key)
+                base_reqs = float(row.get("baseline_reqs", 0.0) or 0.0)
+                p99_reqs = float(row.get("p99_reqs", 0.0) or 0.0)
+                vol_limit = max(
+                    float(self.config.anomaly_http_volume_floor),
+                    base_reqs * self.config.anomaly_http_volume_factor,
+                    p99_reqs * peak_factor,
+                )
+                severe_vol_limit = vol_limit * esc_factor
+
+                if reqs >= vol_limit:
+                    v_streak = self._http_vol_spike_streaks.get(s_key, 0) + 1
+                    self._http_vol_spike_streaks[s_key] = v_streak
+                else:
+                    v_streak = 0
+                    self._http_vol_spike_streaks.pop(s_key, None)
+
+                if reqs >= severe_vol_limit:
+                    v_sev_streak = self._http_vol_spike_severe_streaks.get(s_key, 0) + 1
+                    self._http_vol_spike_severe_streaks[s_key] = v_sev_streak
+                else:
+                    v_sev_streak = 0
+                    self._http_vol_spike_severe_streaks.pop(s_key, None)
+
+                top_ep_note = (
+                    f" | endpoint mais acessado: {row['top_method']} {row['top_path']} "
+                    f"({row['top_reqs']} reqs)"
+                    if row.get("top_path")
+                    else ""
+                )
+                vol_p99_note = f", p99={p99_reqs:.0f}" if p99_reqs > 0 else ""
+                if v_sev_streak >= vol_consec_req:
+                    summary = (
+                        f"Volume severo HTTP ({v_sev_streak} ciclos) em {win_min}m: "
+                        f"atual={reqs} reqs | baseline faixa horária={base_reqs:.1f}"
+                        f"{vol_p99_note} (limite={vol_limit:.0f}, severo={severe_vol_limit:.0f})"
+                        f"{top_ep_note}"
+                    )
+                    rec = self._emit_anomaly(
+                        app_name=app,
+                        service_name=svc,
+                        anomaly_type="http_volume_spike_severe",
+                        title="🔥 PICO SEVERO HTTP [volume 5x]",
+                        summary_text=summary,
+                        level="ERROR",
+                        now_utc=now,
+                        now_mono=mono,
+                        host_name=h_name,
+                    )
+                    if rec is not None:
+                        emitted.append(rec)
+                elif v_streak >= vol_consec_req:
+                    summary = (
+                        f"Volume HTTP em {win_min}m ({v_streak} ciclos): atual={reqs} reqs | "
+                        f"baseline faixa horária={base_reqs:.1f}{vol_p99_note} "
+                        f"(limite={vol_limit:.0f}){top_ep_note}"
+                    )
+                    rec = self._emit_anomaly(
+                        app_name=app,
+                        service_name=svc,
+                        anomaly_type="http_volume_spike",
+                        title="📈 ANOMALIA HTTP [volume]",
+                        summary_text=summary,
+                        level="WARNING",
+                        now_utc=now,
+                        now_mono=mono,
+                        host_name=h_name,
+                    )
+                    if rec is not None:
+                        emitted.append(rec)
+
             if reqs < min_reqs:
                 continue
 
@@ -355,6 +440,7 @@ class AnomalyDetector:
                 )
                 lat_peak_note = f", p99={p99_lat:.2f}s" if p99_lat > 0 else ""
                 if row["recent_avg_sec"] >= lat_limit * esc_factor:
+                    service_latency_level[(h_name, app, svc)] = "ERROR"
                     summary = (
                         f"Latência HTTP severa em {win_min}m: {row['recent_avg_sec']:.2f}s | "
                         f"baseline={row['hist_avg_sec']:.2f}s{lat_peak_note} "
@@ -374,6 +460,7 @@ class AnomalyDetector:
                     if rec is not None:
                         emitted.append(rec)
                 elif row["recent_avg_sec"] >= lat_limit:
+                    service_latency_level[(h_name, app, svc)] = "WARNING"
                     summary = (
                         f"Latência HTTP média em {win_min}m: {row['recent_avg_sec']:.2f}s | "
                         f"baseline={row['hist_avg_sec']:.2f}s{lat_peak_note} "
@@ -454,6 +541,206 @@ class AnomalyDetector:
                         )
                     if rec is not None:
                         emitted.append(rec)
+
+        for k in list(self._http_vol_spike_streaks.keys()):
+            if k not in seen_http_vol_keys:
+                self._http_vol_spike_streaks.pop(k, None)
+                self._http_vol_spike_severe_streaks.pop(k, None)
+
+        # 3b. Per-Endpoint HTTP Latency (anti-dilution + deduplication with service-wide alert)
+        if warmed_up:
+            ep_min_reqs = self.config.anomaly_http_endpoint_min_requests
+            ep_rows = self.storage.get_http_endpoint_latency_and_baseline(
+                now_utc=now,
+                window_minutes=win_min,
+                baseline_days=self.config.anomaly_baseline_days,
+                min_endpoint_reqs=ep_min_reqs,
+            )
+            for er in ep_rows:
+                h_name = str(er.get("host_name") or default_host)
+                app = er["app_name"]
+                svc = er["service_name"]
+                if _is_opted_out(h_name, app, svc):
+                    continue
+                if er["hist_reqs"] < ep_min_reqs:
+                    continue
+
+                p99_ep_lat = float(er.get("p99_avg_sec", 0.0) or 0.0)
+                ep_lat_limit = max(
+                    self.config.anomaly_endpoint_latency_floor_seconds,
+                    er["hist_avg_sec"] * self.config.anomaly_latency_factor,
+                    p99_ep_lat * peak_factor,
+                )
+                ep_sev_limit = ep_lat_limit * esc_factor
+                ep_label = f"{er['method']} {er['path']}"
+                fp_extra = f"{er['method']}:{er['path']}"
+                svc_lat_lvl = service_latency_level.get((h_name, app, svc))
+                ep_p99_note = f", p99={p99_ep_lat:.2f}s" if p99_ep_lat > 0 else ""
+
+                if er["recent_avg_sec"] >= ep_sev_limit and svc_lat_lvl != "ERROR":
+                    summary = (
+                        f"Latência severa em {ep_label} ({win_min}m): {er['recent_avg_sec']:.2f}s | "
+                        f"máx={er['recent_max_sec']:.2f}s, baseline={er['hist_avg_sec']:.2f}s"
+                        f"{ep_p99_note} (limite={ep_lat_limit:.2f}s, severo={ep_sev_limit:.2f}s, "
+                        f"reqs={er['recent_reqs']})"
+                    )
+                    rec = self._emit_anomaly(
+                        app_name=app,
+                        service_name=svc,
+                        anomaly_type="http_endpoint_latency_severe",
+                        title="🚨 DEGRADAÇÃO SEVERA ENDPOINT [latência 5x]",
+                        summary_text=summary,
+                        level="ERROR",
+                        now_utc=now,
+                        now_mono=mono,
+                        host_name=h_name,
+                        fp_extra=fp_extra,
+                    )
+                    if rec is not None:
+                        emitted.append(rec)
+                elif er["recent_avg_sec"] >= ep_lat_limit and svc_lat_lvl not in {"WARNING", "ERROR"}:
+                    summary = (
+                        f"Latência média em {ep_label} ({win_min}m): {er['recent_avg_sec']:.2f}s | "
+                        f"máx={er['recent_max_sec']:.2f}s, baseline={er['hist_avg_sec']:.2f}s"
+                        f"{ep_p99_note} (limite={ep_lat_limit:.2f}s, reqs={er['recent_reqs']})"
+                    )
+                    rec = self._emit_anomaly(
+                        app_name=app,
+                        service_name=svc,
+                        anomaly_type="http_endpoint_latency",
+                        title="🐢 DEGRADAÇÃO ENDPOINT [latência]",
+                        summary_text=summary,
+                        level="WARNING",
+                        now_utc=now,
+                        now_mono=mono,
+                        host_name=h_name,
+                        fp_extra=fp_extra,
+                    )
+                    if rec is not None:
+                        emitted.append(rec)
+
+        # 3c. Sudden HTTP Volume Drop (weekday vs weekend + active/online container check)
+        if warmed_up:
+            eligible_containers: Dict[Tuple[str, str], str] = {}
+            for c in containers:
+                if c.get("anomaly_opt_out") or c.get("host_online") is False:
+                    continue
+                attached_at = c.get("attached_at") or self.boot_ts
+                if attached_at.tzinfo is None:
+                    attached_at = attached_at.replace(tzinfo=timezone.utc)
+                ref_start = max(attached_at.astimezone(timezone.utc), self.boot_ts)
+                if (now - ref_start) < timedelta(minutes=win_min):
+                    continue
+                h_low = str(c.get("host_name") or default_host).strip().lower()
+                cname = str(c.get("container_name") or c.get("service_name") or "").strip()
+                for k in (c.get("service_name"), c.get("app_name")):
+                    if k:
+                        eligible_containers.setdefault((h_low, str(k).strip().lower()), cname)
+
+            if not eligible_containers:
+                self._http_vol_drop_streaks.clear()
+                self._http_vol_drop_severe_streaks.clear()
+            else:
+                drop_base_mins, drop_rows = self.storage.get_http_volume_drop_baseline(
+                    now_utc=now,
+                    window_minutes=win_min,
+                    baseline_days=self.config.anomaly_baseline_days,
+                )
+                seen_drop_keys = set()
+                if drop_base_mins >= max(30, win_min):
+                    drop_floor = float(self.config.anomaly_http_drop_baseline_floor)
+                    drop_ratio = self.config.anomaly_http_drop_ratio
+                    drop_sev_ratio = self.config.anomaly_http_drop_severe_ratio
+                    drop_consec = max(1, self.config.anomaly_http_drop_consecutive)
+                    drop_sev_consec = max(1, self.config.anomaly_http_drop_severe_consecutive)
+                    for dr in drop_rows:
+                        h_name = str(dr.get("host_name") or default_host)
+                        app = dr["app_name"]
+                        svc = dr["service_name"]
+                        if _is_opted_out(h_name, app, svc):
+                            continue
+                        h_low = h_name.strip().lower()
+                        cname = (
+                            eligible_containers.get((h_low, svc.strip().lower()))
+                            or eligible_containers.get((h_low, app.strip().lower()))
+                        )
+                        if cname is None:
+                            continue
+
+                        s_key = (h_name, app, svc)
+                        seen_drop_keys.add(s_key)
+                        base_reqs = float(dr.get("baseline_reqs", 0.0) or 0.0)
+                        p05_reqs = float(dr.get("p05_reqs", 0.0) or 0.0)
+                        rec_reqs = int(dr.get("recent_reqs", 0) or 0)
+                        if base_reqs < drop_floor or p05_reqs <= 0.0:
+                            self._http_vol_drop_streaks.pop(s_key, None)
+                            self._http_vol_drop_severe_streaks.pop(s_key, None)
+                            continue
+
+                        is_drop = rec_reqs <= (base_reqs * drop_ratio) and rec_reqs <= p05_reqs
+                        is_severe_drop = rec_reqs <= (base_reqs * drop_sev_ratio)
+
+                        if is_drop:
+                            d_streak = self._http_vol_drop_streaks.get(s_key, 0) + 1
+                            self._http_vol_drop_streaks[s_key] = d_streak
+                        else:
+                            d_streak = 0
+                            self._http_vol_drop_streaks.pop(s_key, None)
+
+                        if is_severe_drop:
+                            d_sev_streak = self._http_vol_drop_severe_streaks.get(s_key, 0) + 1
+                            self._http_vol_drop_severe_streaks[s_key] = d_sev_streak
+                        else:
+                            d_sev_streak = 0
+                            self._http_vol_drop_severe_streaks.pop(s_key, None)
+
+                        day_label = "fim de semana" if dr.get("is_weekend") else "dia útil"
+                        drop_pct = max(0.0, (1.0 - (rec_reqs / base_reqs)) * 100.0)
+                        if d_sev_streak >= drop_sev_consec:
+                            summary = (
+                                f"Queda severa de tráfego HTTP ({d_sev_streak} ciclos, {day_label}) em {win_min}m: "
+                                f"atual={rec_reqs} reqs (-{drop_pct:.0f}%) | baseline={base_reqs:.1f}, "
+                                f"p05={p05_reqs:.0f}"
+                            )
+                            rec = self._emit_anomaly(
+                                app_name=app,
+                                service_name=svc,
+                                anomaly_type="http_volume_drop_severe",
+                                title="🚨 QUEDA SEVERA HTTP [volume]",
+                                summary_text=summary,
+                                level="ERROR",
+                                now_utc=now,
+                                now_mono=mono,
+                                container_name=cname,
+                                host_name=h_name,
+                            )
+                            if rec is not None:
+                                emitted.append(rec)
+                        elif d_streak >= drop_consec:
+                            summary = (
+                                f"Queda de volume HTTP ({d_streak} ciclos, {day_label}) em {win_min}m: "
+                                f"atual={rec_reqs} reqs (-{drop_pct:.0f}%) | baseline={base_reqs:.1f}, "
+                                f"p05={p05_reqs:.0f}"
+                            )
+                            rec = self._emit_anomaly(
+                                app_name=app,
+                                service_name=svc,
+                                anomaly_type="http_volume_drop",
+                                title="📉 QUEDA DE VOLUME HTTP",
+                                summary_text=summary,
+                                level="WARNING",
+                                now_utc=now,
+                                now_mono=mono,
+                                container_name=cname,
+                                host_name=h_name,
+                            )
+                            if rec is not None:
+                                emitted.append(rec)
+
+                for k in list(self._http_vol_drop_streaks.keys()):
+                    if k not in seen_drop_keys:
+                        self._http_vol_drop_streaks.pop(k, None)
+                        self._http_vol_drop_severe_streaks.pop(k, None)
 
         # 4. Crash Loop / Restart Storm (always active, independent of warm-up)
         restart_rows = self.storage.get_recent_restart_counts(

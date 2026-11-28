@@ -154,6 +154,16 @@ class MonitorConfig:
     anomaly_peak_factor: float = 1.5
     anomaly_log_spike_consecutive: int = 2
     anomaly_escalation_factor: float = 5.0
+    anomaly_http_volume_factor: float = 4.0
+    anomaly_http_volume_floor: int = 150
+    anomaly_http_volume_consecutive: int = 2
+    anomaly_http_endpoint_min_requests: int = 5
+    anomaly_endpoint_latency_floor_seconds: float = 3.0
+    anomaly_http_drop_baseline_floor: int = 50
+    anomaly_http_drop_ratio: float = 0.20
+    anomaly_http_drop_severe_ratio: float = 0.05
+    anomaly_http_drop_consecutive: int = 3
+    anomaly_http_drop_severe_consecutive: int = 10
 
     def __post_init__(self) -> None:
         self.error_threshold = (
@@ -185,6 +195,22 @@ class MonitorConfig:
         self.anomaly_peak_factor = max(1.0, float(self.anomaly_peak_factor))
         self.anomaly_log_spike_consecutive = max(1, int(self.anomaly_log_spike_consecutive))
         self.anomaly_escalation_factor = max(1.5, float(self.anomaly_escalation_factor))
+        self.anomaly_http_volume_factor = max(1.1, float(self.anomaly_http_volume_factor))
+        self.anomaly_http_volume_floor = max(1, int(self.anomaly_http_volume_floor))
+        self.anomaly_http_volume_consecutive = max(1, int(self.anomaly_http_volume_consecutive))
+        self.anomaly_http_endpoint_min_requests = max(1, int(self.anomaly_http_endpoint_min_requests))
+        self.anomaly_endpoint_latency_floor_seconds = max(
+            0.1, float(self.anomaly_endpoint_latency_floor_seconds)
+        )
+        self.anomaly_http_drop_baseline_floor = max(1, int(self.anomaly_http_drop_baseline_floor))
+        self.anomaly_http_drop_ratio = min(0.95, max(0.01, float(self.anomaly_http_drop_ratio)))
+        self.anomaly_http_drop_severe_ratio = min(
+            self.anomaly_http_drop_ratio, max(0.0, float(self.anomaly_http_drop_severe_ratio))
+        )
+        self.anomaly_http_drop_consecutive = max(1, int(self.anomaly_http_drop_consecutive))
+        self.anomaly_http_drop_severe_consecutive = max(
+            1, int(self.anomaly_http_drop_severe_consecutive)
+        )
 
     @classmethod
     def from_env(cls, env_file: Optional[str] = None) -> "MonitorConfig":
@@ -341,6 +367,38 @@ class MonitorConfig:
             ),
             anomaly_escalation_factor=_get_float_env(
                 "ANOMALY_ESCALATION_FACTOR", 5.0, minimum=1.5
+            ),
+            anomaly_http_volume_factor=_get_float_env(
+                "ANOMALY_HTTP_VOLUME_FACTOR", 4.0, minimum=1.1
+            ),
+            anomaly_http_volume_floor=_get_int_env(
+                "ANOMALY_HTTP_VOLUME_FLOOR", 150, minimum=1
+            ),
+            anomaly_http_volume_consecutive=_get_int_env(
+                "ANOMALY_HTTP_VOLUME_CONSECUTIVE", 2, minimum=1
+            ),
+            anomaly_http_endpoint_min_requests=_get_int_env(
+                "ANOMALY_HTTP_ENDPOINT_MIN_REQUESTS", 5, minimum=1
+            ),
+            anomaly_endpoint_latency_floor_seconds=_get_float_env(
+                "ANOMALY_ENDPOINT_LATENCY_FLOOR_SEC",
+                _get_float_env("ANOMALY_ENDPOINT_LATENCY_FLOOR_SECONDS", 3.0, minimum=0.1),
+                minimum=0.1,
+            ),
+            anomaly_http_drop_baseline_floor=_get_int_env(
+                "ANOMALY_HTTP_DROP_BASELINE_FLOOR", 50, minimum=1
+            ),
+            anomaly_http_drop_ratio=_get_float_env(
+                "ANOMALY_HTTP_DROP_RATIO", 0.20, minimum=0.01
+            ),
+            anomaly_http_drop_severe_ratio=_get_float_env(
+                "ANOMALY_HTTP_DROP_SEVERE_RATIO", 0.05, minimum=0.0
+            ),
+            anomaly_http_drop_consecutive=_get_int_env(
+                "ANOMALY_HTTP_DROP_CONSECUTIVE", 3, minimum=1
+            ),
+            anomaly_http_drop_severe_consecutive=_get_int_env(
+                "ANOMALY_HTTP_DROP_SEVERE_CONSECUTIVE", 10, minimum=1
             ),
         )
 

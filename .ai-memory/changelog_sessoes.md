@@ -2,9 +2,10 @@
 project: CscTrackerMonitor
 kind: changelog
 tier: working
-updated_at: 2026-11-25
+updated_at: 2026-11-28
 ---
 
 # 📜 Changelog de Sessões — `CscTrackerMonitor`
 
+- **2026-11-28 — Task #133 (Anomalias de Volume HTTP e Latência por Endpoint):** Adicionadas anomalias `http_volume_spike`/`severe`, `http_endpoint_latency`/`severe` (anti-diluição com fingerprint por rota) e `http_volume_drop`/`severe` (baseline horário + dia útil vs. fim de semana e guarda `p05 > 0`), com 45/45 testes offline passando.
 - **2026-11-25 — Task #108 (Criação v1):** Repositório inicializado, arquitetura `docker.sock` + Prometheus + SQLite WAL + Alertas/Bot Telegram implementada e validada offline.

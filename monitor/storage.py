@@ -1583,12 +1583,12 @@ class MonitorStorage:
             )
         return baseline_minutes, results
 
-    def get_http_window_and_baseline(
+    def _window_bounds(
         self,
         now_utc: datetime,
-        window_minutes: int = 5,
-        baseline_days: int = 14,
-    ) -> List[dict]:
+        window_minutes: int,
+        baseline_days: int,
+    ) -> Tuple[datetime, str, str, str, str, Tuple[str, str, str], int]:
         now_min = (
             now_utc.astimezone(timezone.utc)
             if now_utc.tzinfo
@@ -1605,10 +1605,43 @@ class MonitorStorage:
             recent_cutoff,
             (now_min - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:00Z"),
         )
-        h1, h2, h3 = self._matching_utc_hours(now_min)
+        hours = self._matching_utc_hours(now_min)
         win_sec = max(60, int(window_minutes) * 60)
+        return now_min, now_iso, recent_cutoff, hist_start, hist_end, hours, win_sec
+
+    def get_http_window_and_baseline(
+        self,
+        now_utc: datetime,
+        window_minutes: int = 5,
+        baseline_days: int = 14,
+    ) -> List[dict]:
+        _, now_iso, recent_cutoff, hist_start, hist_end, (h1, h2, h3), win_sec = (
+            self._window_bounds(now_utc, window_minutes, baseline_days)
+        )
 
         with self._db_lock:
+            log_mins_row = self._conn.execute(
+                """
+                SELECT COUNT(DISTINCT bucket_ts) AS mins
+                FROM log_stats_buckets
+                WHERE bucket_ts >= ? AND bucket_ts <= ?
+                  AND substr(bucket_ts, 12, 2) IN (?, ?, ?)
+                """,
+                (hist_start, hist_end, h1, h2, h3),
+            ).fetchone()
+            http_mins_row = self._conn.execute(
+                """
+                SELECT COUNT(DISTINCT bucket_ts) AS mins
+                FROM http_endpoint_stats
+                WHERE bucket_ts >= ? AND bucket_ts <= ?
+                  AND substr(bucket_ts, 12, 2) IN (?, ?, ?)
+                """,
+                (hist_start, hist_end, h1, h2, h3),
+            ).fetchone()
+            mins_log = int(log_mins_row["mins"] or 0) if log_mins_row is not None else 0
+            mins_http = int(http_mins_row["mins"] or 0) if http_mins_row is not None else 0
+            baseline_minutes = max(mins_log, mins_http)
+
             recent_rows = self._conn.execute(
                 """
                 SELECT host_name, app_name, service_name,
@@ -1626,6 +1659,7 @@ class MonitorStorage:
             worst_rows = self._conn.execute(
                 """
                 SELECT host_name, app_name, service_name, method, path,
+                       SUM(count) AS ep_reqs,
                        SUM(duration_sum) / MAX(SUM(count), 1) AS ep_avg_sec
                 FROM http_endpoint_stats
                 WHERE bucket_ts > ? AND bucket_ts <= ?
@@ -1654,16 +1688,17 @@ class MonitorStorage:
                 """
                 SELECT host_name, app_name, service_name,
                        CAST(strftime('%s', bucket_ts) AS INTEGER) / ? AS win_bucket,
+                       SUM(count) AS win_reqs,
                        SUM(duration_sum) / MAX(SUM(count), 1) AS win_avg_sec
                 FROM http_endpoint_stats
                 WHERE bucket_ts >= ? AND bucket_ts <= ?
                 GROUP BY host_name, app_name, service_name, win_bucket
-                HAVING SUM(count) >= 3
                 """,
                 (win_sec, hist_start, hist_end),
             ).fetchall()
 
         worst_map = {}
+        top_vol_map = {}
         for w in worst_rows:
             k = (w["host_name"], w["app_name"], w["service_name"])
             if k not in worst_map:
@@ -1672,20 +1707,36 @@ class MonitorStorage:
                     w["path"],
                     float(w["ep_avg_sec"] or 0.0),
                 )
+            ep_reqs = int(w["ep_reqs"] or 0)
+            prev_top = top_vol_map.get(k)
+            if prev_top is None or ep_reqs > prev_top[2]:
+                top_vol_map[k] = (w["method"], w["path"], ep_reqs)
 
         hist_map = {
             (r["host_name"], r["app_name"], r["service_name"]): r for r in hist_rows
         }
         http_p99_map: Dict[Tuple[str, str, str], List[float]] = {}
+        http_vol_p99_map: Dict[Tuple[str, str, str], List[float]] = {}
         for hw in http_win_rows:
             wk = (hw["host_name"], hw["app_name"], hw["service_name"])
-            http_p99_map.setdefault(wk, []).append(float(hw["win_avg_sec"] or 0.0))
+            win_reqs = int(hw["win_reqs"] or 0)
+            if win_reqs > 0:
+                http_vol_p99_map.setdefault(wk, []).append(float(win_reqs))
+            if win_reqs >= 3:
+                http_p99_map.setdefault(wk, []).append(float(hw["win_avg_sec"] or 0.0))
 
         results = []
         for r in recent_rows:
             k = (r["host_name"], r["app_name"], r["service_name"])
             hr = hist_map.get(k)
             w_method, w_path, w_avg = worst_map.get(k, ("", "", 0.0))
+            t_method, t_path, t_reqs = top_vol_map.get(k, ("", "", 0))
+            hist_reqs = int(hr["hist_reqs"] or 0) if hr is not None else 0
+            baseline_reqs = (
+                (hist_reqs / baseline_minutes) * window_minutes
+                if baseline_minutes > 0
+                else 0.0
+            )
             results.append(
                 {
                     "host_name": r["host_name"],
@@ -1698,14 +1749,243 @@ class MonitorStorage:
                     "worst_method": w_method,
                     "worst_path": w_path,
                     "worst_avg_sec": w_avg,
-                    "hist_reqs": int(hr["hist_reqs"] or 0) if hr is not None else 0,
+                    "top_method": t_method,
+                    "top_path": t_path,
+                    "top_reqs": t_reqs,
+                    "hist_reqs": hist_reqs,
                     "hist_avg_sec": float(hr["hist_avg_sec"] or 0.0) if hr is not None else 0.0,
                     "hist_5xx": int(hr["hist_5xx"] or 0) if hr is not None else 0,
                     "hist_4xx": int(hr["hist_4xx"] or 0) if hr is not None else 0,
+                    "baseline_minutes": baseline_minutes,
+                    "baseline_reqs": baseline_reqs,
                     "p99_avg_sec": _percentile(http_p99_map.get(k, []), 0.99),
+                    "p99_reqs": _percentile(http_vol_p99_map.get(k, []), 0.99),
                 }
             )
         return results
+
+    def get_http_endpoint_latency_and_baseline(
+        self,
+        now_utc: datetime,
+        window_minutes: int = 5,
+        baseline_days: int = 14,
+        min_endpoint_reqs: int = 5,
+    ) -> List[dict]:
+        """Return per-endpoint 5m latency stats alongside matching-hour historical baseline and p99."""
+        _, now_iso, recent_cutoff, hist_start, hist_end, (h1, h2, h3), win_sec = (
+            self._window_bounds(now_utc, window_minutes, baseline_days)
+        )
+        min_reqs = max(1, int(min_endpoint_reqs))
+
+        with self._db_lock:
+            recent_ep_rows = self._conn.execute(
+                """
+                SELECT host_name, app_name, service_name, method, path,
+                       SUM(count) AS recent_reqs,
+                       SUM(duration_sum) / MAX(SUM(count), 1) AS recent_avg_sec,
+                       MAX(duration_max) AS recent_max_sec
+                FROM http_endpoint_stats
+                WHERE bucket_ts > ? AND bucket_ts <= ?
+                GROUP BY host_name, app_name, service_name, method, path
+                HAVING SUM(count) >= ?
+                """,
+                (recent_cutoff, now_iso, min_reqs),
+            ).fetchall()
+
+            if not recent_ep_rows:
+                return []
+
+            hist_ep_rows = self._conn.execute(
+                """
+                SELECT host_name, app_name, service_name, method, path,
+                       SUM(count) AS hist_reqs,
+                       SUM(duration_sum) / MAX(SUM(count), 1) AS hist_avg_sec
+                FROM http_endpoint_stats
+                WHERE bucket_ts >= ? AND bucket_ts <= ?
+                  AND substr(bucket_ts, 12, 2) IN (?, ?, ?)
+                GROUP BY host_name, app_name, service_name, method, path
+                """,
+                (hist_start, hist_end, h1, h2, h3),
+            ).fetchall()
+
+            win_ep_rows = self._conn.execute(
+                """
+                SELECT host_name, app_name, service_name, method, path,
+                       CAST(strftime('%s', bucket_ts) AS INTEGER) / ? AS win_bucket,
+                       SUM(duration_sum) / MAX(SUM(count), 1) AS win_avg_sec
+                FROM http_endpoint_stats
+                WHERE bucket_ts >= ? AND bucket_ts <= ?
+                GROUP BY host_name, app_name, service_name, method, path, win_bucket
+                HAVING SUM(count) >= 2
+                """,
+                (win_sec, hist_start, hist_end),
+            ).fetchall()
+
+        hist_map = {
+            (r["host_name"], r["app_name"], r["service_name"], r["method"], r["path"]): r
+            for r in hist_ep_rows
+        }
+        p99_map: Dict[Tuple[str, str, str, str, str], List[float]] = {}
+        for wr in win_ep_rows:
+            wk = (wr["host_name"], wr["app_name"], wr["service_name"], wr["method"], wr["path"])
+            p99_map.setdefault(wk, []).append(float(wr["win_avg_sec"] or 0.0))
+
+        results = []
+        for r in recent_ep_rows:
+            k = (r["host_name"], r["app_name"], r["service_name"], r["method"], r["path"])
+            hr = hist_map.get(k)
+            results.append(
+                {
+                    "host_name": r["host_name"],
+                    "app_name": r["app_name"],
+                    "service_name": r["service_name"],
+                    "method": r["method"],
+                    "path": r["path"],
+                    "recent_reqs": int(r["recent_reqs"] or 0),
+                    "recent_avg_sec": float(r["recent_avg_sec"] or 0.0),
+                    "recent_max_sec": float(r["recent_max_sec"] or 0.0),
+                    "hist_reqs": int(hr["hist_reqs"] or 0) if hr is not None else 0,
+                    "hist_avg_sec": float(hr["hist_avg_sec"] or 0.0) if hr is not None else 0.0,
+                    "p99_avg_sec": _percentile(p99_map.get(k, []), 0.99),
+                }
+            )
+        return results
+
+    def get_http_volume_drop_baseline(
+        self,
+        now_utc: datetime,
+        window_minutes: int = 5,
+        baseline_days: int = 14,
+    ) -> Tuple[int, List[dict]]:
+        """Return matching-hour and day-type (weekday vs weekend) HTTP request baselines with p05."""
+        now_min, now_iso, recent_cutoff, hist_start, hist_end, (h1, h2, h3), win_sec = (
+            self._window_bounds(now_utc, window_minutes, baseline_days)
+        )
+        is_weekend = now_min.weekday() >= 5
+        day_filter = (
+            "strftime('%w', bucket_ts) IN ('0', '6')"
+            if is_weekend
+            else "strftime('%w', bucket_ts) NOT IN ('0', '6')"
+        )
+        params = (hist_start, hist_end, h1, h2, h3)
+
+        with self._db_lock:
+            mins_row = self._conn.execute(
+                f"""
+                SELECT COUNT(*) AS mins FROM (
+                    SELECT bucket_ts FROM log_stats_buckets
+                    WHERE bucket_ts >= ? AND bucket_ts <= ?
+                      AND substr(bucket_ts, 12, 2) IN (?, ?, ?)
+                      AND {day_filter}
+                    UNION
+                    SELECT bucket_ts FROM http_endpoint_stats
+                    WHERE bucket_ts >= ? AND bucket_ts <= ?
+                      AND substr(bucket_ts, 12, 2) IN (?, ?, ?)
+                      AND {day_filter}
+                )
+                """,
+                params + params,
+            ).fetchone()
+            baseline_daytype_minutes = int(mins_row["mins"] or 0) if mins_row is not None else 0
+
+            win_cnt_row = self._conn.execute(
+                f"""
+                SELECT COUNT(*) AS wins FROM (
+                    SELECT CAST(strftime('%s', bucket_ts) AS INTEGER) / ? AS win_bucket
+                    FROM log_stats_buckets
+                    WHERE bucket_ts >= ? AND bucket_ts <= ?
+                      AND substr(bucket_ts, 12, 2) IN (?, ?, ?)
+                      AND {day_filter}
+                    UNION
+                    SELECT CAST(strftime('%s', bucket_ts) AS INTEGER) / ? AS win_bucket
+                    FROM http_endpoint_stats
+                    WHERE bucket_ts >= ? AND bucket_ts <= ?
+                      AND substr(bucket_ts, 12, 2) IN (?, ?, ?)
+                      AND {day_filter}
+                )
+                """,
+                (win_sec,) + params + (win_sec,) + params,
+            ).fetchone()
+            total_active_windows = (
+                int(win_cnt_row["wins"] or 0) if win_cnt_row is not None else 0
+            )
+
+            hist_rows = self._conn.execute(
+                f"""
+                SELECT host_name, app_name, service_name,
+                       SUM(count) AS hist_reqs
+                FROM http_endpoint_stats
+                WHERE bucket_ts >= ? AND bucket_ts <= ?
+                  AND substr(bucket_ts, 12, 2) IN (?, ?, ?)
+                  AND {day_filter}
+                GROUP BY host_name, app_name, service_name
+                """,
+                params,
+            ).fetchall()
+
+            hist_win_rows = self._conn.execute(
+                f"""
+                SELECT host_name, app_name, service_name,
+                       CAST(strftime('%s', bucket_ts) AS INTEGER) / ? AS win_bucket,
+                       SUM(count) AS win_reqs
+                FROM http_endpoint_stats
+                WHERE bucket_ts >= ? AND bucket_ts <= ?
+                  AND substr(bucket_ts, 12, 2) IN (?, ?, ?)
+                  AND {day_filter}
+                GROUP BY host_name, app_name, service_name, win_bucket
+                """,
+                (win_sec,) + params,
+            ).fetchall()
+
+            recent_rows = self._conn.execute(
+                """
+                SELECT host_name, app_name, service_name,
+                       SUM(count) AS recent_reqs
+                FROM http_endpoint_stats
+                WHERE bucket_ts > ? AND bucket_ts <= ?
+                GROUP BY host_name, app_name, service_name
+                """,
+                (recent_cutoff, now_iso),
+            ).fetchall()
+
+        win_vals_map: Dict[Tuple[str, str, str], List[float]] = {}
+        for wr in hist_win_rows:
+            wk = (wr["host_name"], wr["app_name"], wr["service_name"])
+            win_vals_map.setdefault(wk, []).append(float(wr["win_reqs"] or 0))
+
+        recent_map = {
+            (r["host_name"], r["app_name"], r["service_name"]): int(r["recent_reqs"] or 0)
+            for r in recent_rows
+        }
+
+        results = []
+        for hr in hist_rows:
+            k = (hr["host_name"], hr["app_name"], hr["service_name"])
+            hist_reqs = int(hr["hist_reqs"] or 0)
+            baseline_reqs = (
+                (hist_reqs / baseline_daytype_minutes) * window_minutes
+                if baseline_daytype_minutes > 0
+                else 0.0
+            )
+            observed_vals = win_vals_map.get(k, [])
+            if total_active_windows > 0:
+                zero_windows = max(0, total_active_windows - len(observed_vals))
+                p05_reqs = _percentile([0.0] * zero_windows + observed_vals, 0.05)
+            else:
+                p05_reqs = 0.0
+
+            results.append(
+                {
+                    "host_name": hr["host_name"],
+                    "app_name": hr["app_name"],
+                    "service_name": hr["service_name"],
+                    "recent_reqs": recent_map.get(k, 0),
+                    "baseline_reqs": baseline_reqs,
+                    "p05_reqs": p05_reqs,
+                    "is_weekend": is_weekend,
+                }
+            )
+        return baseline_daytype_minutes, results
 
     def get_recent_restart_counts(
         self, now_utc: datetime, window_minutes: int = 10

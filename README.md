@@ -13,7 +13,7 @@ Serviço em Python 3.15 baseado em `csctracker-py-core` (`Starter` + Flask + Wai
   - Comandos diretos sem IA: `/status`, `/erros [app]`, `/lentos [app]`, `/http [app]`, `/anomalias [app]`, `/regras`, `/threshold`, `/ajuda`.
   - Perguntas em linguagem natural respondidas a partir do resumo do SQLite.
   - Controle de ruído: padrão `5x/1m` para `ERROR` (`10%` arredondado para cima em `CRITICAL`), proteção anti-tempestade por serviço/global e 2º grupo silenciado opcional (`TELEGRAM_NOISE_CHAT_ID`) para 1º registro (`desde sempre` no SQLite) e excedentes de tempestade.
-- **Detecção de Anomalias Comportamentais:** spikes de volume/erros, degradação de latência/5xx/4xx (baseline por faixa horária no SQLite com warm-up de 24h), crash loops (`restart`/`die`) e silêncio súbito via opt-in (`logmonitor.watch_silence=true` ou `ANOMALY_SILENCE_SERVICES`). Opt-out por container com `logmonitor.anomaly=false`.
+- **Detecção de Anomalias Comportamentais:** spikes de volume/erros e de requisições HTTP (`http_volume_spike`, `http_volume_drop`), degradação de latência por serviço e por endpoint isolado (`http_endpoint_latency`), taxas `5xx`/`4xx` (baseline por faixa horária no SQLite com warm-up de 24h), crash loops (`restart`/`die`) e silêncio súbito via opt-in (`logmonitor.watch_silence=true` ou `ANOMALY_SILENCE_SERVICES`). Opt-out por container com `logmonitor.anomaly=false`.
 
 ## Endpoints HTTP
 - `GET /metrics` — métricas no formato Prometheus (expostas nativamente pelo `Starter` via `prometheus_client.REGISTRY`, com compressão `gzip` automática quando suportado pelo cliente).
@@ -66,6 +66,16 @@ Serviço em Python 3.15 baseado em `csctracker-py-core` (`Starter` + Flask + Wai
 | `ANOMALY_PEAK_FACTOR` | `1.5` | Multiplicador aplicado sobre o `p99` histórico de 5m (`log_spike`, `error_spike`, `http_latency`). |
 | `ANOMALY_LOG_SPIKE_CONSECUTIVE` | `2` | Janelas consecutivas acima do limite exigidas para disparar `log_spike`. |
 | `ANOMALY_ESCALATION_FACTOR` | `5.0` | Fator de ruptura para promover anomalias `WARNING` do grupo silenciado ao grupo principal (`ERROR`). |
+| `ANOMALY_HTTP_VOLUME_FACTOR` | `4.0` | Multiplicador sobre baseline horário de requisições HTTP para `http_volume_spike`. |
+| `ANOMALY_HTTP_VOLUME_FLOOR` | `150` | Piso mínimo de requisições HTTP em `5m` para `http_volume_spike`. |
+| `ANOMALY_HTTP_VOLUME_CONSECUTIVE` | `2` | Janelas consecutivas exigidas para `http_volume_spike` / `severe`. |
+| `ANOMALY_HTTP_ENDPOINT_MIN_REQUESTS` | `5` | Mínimo de requisições em `5m` (e histórico) para latência por endpoint. |
+| `ANOMALY_ENDPOINT_LATENCY_FLOOR_SEC` | `3.0` | Piso mínimo de latência média (s) para `http_endpoint_latency`. |
+| `ANOMALY_HTTP_DROP_BASELINE_FLOOR` | `50` | Baseline mínimo (reqs/`5m`) para habilitar detecção de `http_volume_drop`. |
+| `ANOMALY_HTTP_DROP_RATIO` | `0.20` | Razão máxima vs baseline (`<= 20%`, queda `>= 80%`) para `http_volume_drop`. |
+| `ANOMALY_HTTP_DROP_SEVERE_RATIO` | `0.05` | Razão máxima vs baseline (`<= 5%`, queda `>= 95%`) para `http_volume_drop_severe`. |
+| `ANOMALY_HTTP_DROP_CONSECUTIVE` | `3` | Ciclos consecutivos exigidos para `http_volume_drop` (`WARNING`). |
+| `ANOMALY_HTTP_DROP_SEVERE_CONSECUTIVE` | `10` | Ciclos consecutivos exigidos para `http_volume_drop_severe` (`ERROR`). |
 | `ANOMALY_SILENCE_SERVICES` | `""` | Serviços opt-in (CSV) monitorados para silêncio súbito (*Dead-Man's Switch*). |
 
 ## Testes Offline
