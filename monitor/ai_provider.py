@@ -8,6 +8,7 @@ from typing import Any, Optional
 import requests
 
 from monitor.config import MonitorConfig
+from monitor.i18n import is_english, normalize_language
 
 _RULE_PROMPT_TEMPLATE = (
     "Você interpreta comandos de operador para regras de monitoramento de logs.\n"
@@ -48,6 +49,47 @@ _ANOMALY_PROMPT = (
     "Você é um engenheiro SRE analisando uma anomalia comportamental em produção. "
     "Responda em português (PT-BR), de forma direta e enxuta (no máximo 3 frases curtas), "
     "indicando a causa provável do desvio em relação ao baseline e a ação recomendada."
+)
+
+_RULE_PROMPT_TEMPLATE_EN = (
+    "You parse operator replies into log monitoring alert rules.\n"
+    "CURRENT_DATE = {now_iso}\n"
+    "Analyze the original alert and the user reply and return ONLY valid JSON with:\n"
+    '{{\n'
+    '  "action": "ignore | threshold | snooze | remove",\n'
+    '  "scope": "host_service | service | global",\n'
+    '  "apply_to_all_errors": false,\n'
+    '  "threshold": <optional int >= 1 for action=threshold>,\n'
+    '  "window_minutes": <optional int >= 1 for action=threshold, default 1>,\n'
+    '  "cooldown_minutes": <optional int >= 0 for action=threshold, default 30>,\n'
+    '  "expires_at": "<ISO-8601 UTC with Z required for action=snooze>",\n'
+    '  "reason": "<short reason in English>"\n'
+    "}}\n"
+    "Use scope='host_service' by default to apply only to the alert's host and service; "
+    "use scope='service' if the user asks across all hosts for that service; "
+    "use scope='global' only if the user explicitly asks for all services. "
+    "Keep apply_to_all_errors=false by default (only the alert fingerprint); "
+    "use apply_to_all_errors=true only if the user asks for ALL errors of the service or globally."
+)
+
+_TRIAGE_PROMPT_EN = (
+    "You are an SRE engineer analyzing a production error or Docker event. "
+    "Reply in English, directly and concisely (at most 3 short sentences), "
+    "stating the probable root cause and recommended action without repeating the stacktrace."
+)
+
+_NL_QUERY_PROMPT_EN = (
+    "You are the observability assistant for CscTrackerMonitor. "
+    "Answer the operator's question in English, concisely and objectively, "
+    "relying exclusively on the real summary data below. "
+    "If there is not enough data in the summary, state that clearly. "
+    "Use plain text without Markdown syntax (do not use **, * or #); use a hyphen (-) for lists."
+)
+
+_ANOMALY_PROMPT_EN = (
+    "You are an SRE engineer analyzing a behavioral anomaly in production. "
+    "Reply in English, directly and concisely (at most 3 short sentences), "
+    "stating the probable cause of the deviation from the baseline and the recommended action."
 )
 
 
@@ -185,10 +227,17 @@ class NullAIProvider(AIProvider):
 class CscTrackerAIProvider(AIProvider):
     """Default AI provider integrating with CscTrackerIA (/analyze)."""
 
-    def __init__(self, url: str, auth_token: str = "", timeout_seconds: float = 8.0):
+    def __init__(
+        self,
+        url: str,
+        auth_token: str = "",
+        timeout_seconds: float = 8.0,
+        language: str = "pt-BR",
+    ):
         self.url = url.strip()
         self.auth_token = auth_token.strip()
         self.timeout_seconds = max(0.5, timeout_seconds)
+        self.language = normalize_language(language)
 
     def _call_analyze(
         self, prompt: str, input_text: str, return_json: bool, task: str
@@ -224,11 +273,16 @@ class CscTrackerAIProvider(AIProvider):
         return None
 
     def triage_error(self, app_name: str, level: str, sanitized_text: str) -> Optional[str]:
+        en = is_english(self.language)
         raw = self._call_analyze(
-            prompt=_TRIAGE_PROMPT,
-            input_text=f"App: {app_name} | Nível: {level}\n{sanitized_text}",
+            prompt=_TRIAGE_PROMPT_EN if en else _TRIAGE_PROMPT,
+            input_text=(
+                f"App: {app_name} | Level: {level}\n{sanitized_text}"
+                if en
+                else f"App: {app_name} | Nível: {level}\n{sanitized_text}"
+            ),
             return_json=False,
-            task="Triagem de erros de logs",
+            task="Log error triage" if en else "Triagem de erros de logs",
         )
         if isinstance(raw, str) and raw.strip():
             return raw.strip()
@@ -237,24 +291,35 @@ class CscTrackerAIProvider(AIProvider):
         return None
 
     def parse_rule_command(self, alert_text: str, user_reply: str) -> Optional[dict]:
+        en = is_english(self.language)
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        prompt = _RULE_PROMPT_TEMPLATE.format(now_iso=now_iso)
-        input_text = f"ALERTA ORIGINAL:\n{alert_text[:1500]}\n\nCOMANDO DO OPERADOR:\n{user_reply[:500]}"
+        template = _RULE_PROMPT_TEMPLATE_EN if en else _RULE_PROMPT_TEMPLATE
+        prompt = template.format(now_iso=now_iso)
+        input_text = (
+            f"ORIGINAL ALERT:\n{alert_text[:1500]}\n\nOPERATOR COMMAND:\n{user_reply[:500]}"
+            if en
+            else f"ALERTA ORIGINAL:\n{alert_text[:1500]}\n\nCOMANDO DO OPERADOR:\n{user_reply[:500]}"
+        )
         raw = self._call_analyze(
             prompt=prompt,
             input_text=input_text,
             return_json=True,
-            task="Interpretação de regras de alerta de logs",
+            task="Log alert rule parsing" if en else "Interpretação de regras de alerta de logs",
         )
         return validate_rule_payload(raw)
 
     def answer_stats_question(self, question: str, stats_snapshot: str) -> Optional[str]:
-        input_text = f"RESUMO SQLITE:\n{stats_snapshot[:4000]}\n\nPERGUNTA:\n{question[:500]}"
+        en = is_english(self.language)
+        input_text = (
+            f"SQLITE SUMMARY:\n{stats_snapshot[:4000]}\n\nQUESTION:\n{question[:500]}"
+            if en
+            else f"RESUMO SQLITE:\n{stats_snapshot[:4000]}\n\nPERGUNTA:\n{question[:500]}"
+        )
         raw = self._call_analyze(
-            prompt=_NL_QUERY_PROMPT,
+            prompt=_NL_QUERY_PROMPT_EN if en else _NL_QUERY_PROMPT,
             input_text=input_text,
             return_json=False,
-            task="Chat de monitoramento de logs",
+            task="Log monitoring chat" if en else "Chat de monitoramento de logs",
         )
         if isinstance(raw, str) and raw.strip():
             return raw.strip()
@@ -263,16 +328,18 @@ class CscTrackerAIProvider(AIProvider):
     def analyze_anomaly(
         self, app_name: str, service_name: str, anomaly_type: str, summary_text: str
     ) -> Optional[str]:
+        en = is_english(self.language)
         svc = (service_name or app_name).strip()
         input_text = (
-            f"App: {app_name} | Serviço: {svc} | Tipo: {anomaly_type}\n"
-            f"{summary_text[:2500]}"
+            f"App: {app_name} | Service: {svc} | Type: {anomaly_type}\n{summary_text[:2500]}"
+            if en
+            else f"App: {app_name} | Serviço: {svc} | Tipo: {anomaly_type}\n{summary_text[:2500]}"
         )
         raw = self._call_analyze(
-            prompt=_ANOMALY_PROMPT,
+            prompt=_ANOMALY_PROMPT_EN if en else _ANOMALY_PROMPT,
             input_text=input_text,
             return_json=False,
-            task="Análise de anomalias de logs",
+            task="Log anomaly analysis" if en else "Análise de anomalias de logs",
         )
         if isinstance(raw, str) and raw.strip():
             return raw.strip()
@@ -289,6 +356,7 @@ def build_ai_provider(config: MonitorConfig) -> AIProvider:
             url=config.ai_url,
             auth_token=config.ai_auth_token,
             timeout_seconds=config.ai_timeout_seconds,
+            language=config.language,
         )
     _stderr(f"AI_PROVIDER desconhecido '{config.ai_provider}', usando NullAIProvider")
     return NullAIProvider()

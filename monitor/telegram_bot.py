@@ -10,6 +10,7 @@ import requests
 from monitor.ai_provider import AIProvider
 from monitor.alert_engine import TELEGRAM_MAX_LEN, truncate_escaped_html
 from monitor.config import MonitorConfig
+from monitor.i18n import is_english
 from monitor.storage import MonitorStorage
 
 _FP_RE = re.compile(r"\bfp:([0-9a-fA-F]{6,32})\b")
@@ -170,6 +171,8 @@ class TelegramBot:
         snapshot = self.storage.build_nl_context_snapshot(hours=24)
         answer = self.ai_provider.answer_stats_question(text, snapshot)
         if not answer:
+            if is_english(self.config.language):
+                return "Could not reach AI right now. Use /status, /errors or /slow."
             return "Não consegui consultar a IA no momento. Use /status, /erros ou /lentos."
         return html.escape(answer, quote=False)
 
@@ -181,8 +184,15 @@ class TelegramBot:
         app_name: str,
         host_name: str = "",
     ) -> str:
+        en = is_english(self.config.language)
         parsed = self.ai_provider.parse_rule_command(alert_text, user_reply)
         if parsed is None:
+            if en:
+                return (
+                    "Could not interpret the command to create/remove a rule. "
+                    "Try something like: 'ignore this error', 'snooze for 7 days', "
+                    "'alert on 10x in 10 min' or 'resume alerts'."
+                )
             return (
                 "Não consegui interpretar o comando para criar/remover a regra. "
                 "Tente algo como: 'ignora esse erro', 'silencia por 7 dias', "
@@ -216,8 +226,18 @@ class TelegramBot:
                 scope, target_svc, target_fp, host_name=target_host
             )
             if deleted:
+                if en:
+                    return (
+                        f"✅ Rule removed for <code>{html.escape(target_fp)}</code> "
+                        f"({html.escape(scope_label)})."
+                    )
                 return (
                     f"✅ Regra removida para <code>{html.escape(target_fp)}</code> "
+                    f"({html.escape(scope_label)})."
+                )
+            if en:
+                return (
+                    f"ℹ️ No active rule found for <code>{html.escape(target_fp)}</code> "
                     f"({html.escape(scope_label)})."
                 )
             return (
@@ -240,10 +260,18 @@ class TelegramBot:
 
         extra = ""
         if action == "snooze" and parsed.get("expires_at"):
-            extra = f" até {parsed['expires_at']}"
+            until_word = "until" if en else "até"
+            extra = f" {until_word} {parsed['expires_at']}"
         elif action == "threshold":
-            extra = f" ({parsed['threshold']}x em {parsed['window_minutes']}m, cooldown {parsed['cooldown_minutes']}m)"
+            in_word = "in" if en else "em"
+            extra = f" ({parsed['threshold']}x {in_word} {parsed['window_minutes']}m, cooldown {parsed['cooldown_minutes']}m)"
 
+        if en:
+            return (
+                f"✅ Rule <b>{html.escape(action)}</b> applied on "
+                f"<code>{html.escape(scope_label)}</code> for "
+                f"<code>{html.escape(target_fp)}</code>{html.escape(extra)}."
+            )
         return (
             f"✅ Regra <b>{html.escape(action)}</b> aplicada em "
             f"<code>{html.escape(scope_label)}</code> para "
@@ -251,6 +279,7 @@ class TelegramBot:
         )
 
     def _handle_threshold_command(self, arg: Optional[str]) -> str:
+        en = is_english(self.config.language)
         if not arg:
             eff_global = self.storage.get_effective_rule("global", "*")
             err_th = (
@@ -269,34 +298,53 @@ class TelegramBot:
                 else self.config.error_cooldown_minutes
             )
             crit_th = max(1, math.ceil(err_th * self.config.critical_threshold_ratio))
-            lines = [
-                "🎚️ <b>Thresholds Atuais</b>",
-                f"• <b>Global ERROR:</b> {err_th}x em {err_win}m (cooldown {err_cd}m)",
-                f"• <b>CRITICAL ({int(self.config.critical_threshold_ratio * 100)}%):</b> {crit_th}x em {err_win}m (cooldown {self.config.critical_cooldown_minutes}m)",
-                f"• <b>Anti-tempestade:</b> serviço={self.config.service_rate_limit}/{self.config.service_rate_window_minutes}m | global={self.config.global_rate_limit}/{self.config.global_rate_window_minutes}m",
-            ]
+            if en:
+                lines = [
+                    "🎚️ <b>Current Thresholds</b>",
+                    f"• <b>Global ERROR:</b> {err_th}x in {err_win}m (cooldown {err_cd}m)",
+                    f"• <b>CRITICAL ({int(self.config.critical_threshold_ratio * 100)}%):</b> {crit_th}x in {err_win}m (cooldown {self.config.critical_cooldown_minutes}m)",
+                    f"• <b>Anti-storm:</b> service={self.config.service_rate_limit}/{self.config.service_rate_window_minutes}m | global={self.config.global_rate_limit}/{self.config.global_rate_window_minutes}m",
+                ]
+            else:
+                lines = [
+                    "🎚️ <b>Thresholds Atuais</b>",
+                    f"• <b>Global ERROR:</b> {err_th}x em {err_win}m (cooldown {err_cd}m)",
+                    f"• <b>CRITICAL ({int(self.config.critical_threshold_ratio * 100)}%):</b> {crit_th}x em {err_win}m (cooldown {self.config.critical_cooldown_minutes}m)",
+                    f"• <b>Anti-tempestade:</b> serviço={self.config.service_rate_limit}/{self.config.service_rate_window_minutes}m | global={self.config.global_rate_limit}/{self.config.global_rate_window_minutes}m",
+                ]
             th_rules = [
                 r for r in self.storage.list_active_rules() if r.get("action") == "threshold"
             ]
             if th_rules:
-                lines.append("\n<b>Overrides ativos:</b>")
+                lines.append("\n<b>Active overrides:</b>" if en else "\n<b>Overrides ativos:</b>")
                 for r in th_rules[:10]:
-                    fp_lbl = "[todos os erros]" if r["fingerprint"] == "*" else r["fingerprint"]
+                    all_lbl = "[all errors]" if en else "[todos os erros]"
+                    fp_lbl = all_lbl if r["fingerprint"] == "*" else r["fingerprint"]
                     lines.append(
                         f"• <code>{html.escape(r['service_name'])}</code> "
                         f"<code>{html.escape(fp_lbl)}</code>: "
                         f"{r['threshold']}x/{r['window_minutes']}m (cd {r['cooldown_minutes']}m)"
                     )
-            lines.append(
-                "\nUso: <code>/threshold [global|&lt;serviço&gt; [fp:...]] &lt;qtd&gt; &lt;janela_min&gt; [cooldown_min]</code>"
-                "\nReset: <code>/threshold reset global|&lt;serviço&gt; [fp:...]</code>"
-            )
+            if en:
+                lines.append(
+                    "\nUsage: <code>/threshold [global|&lt;service&gt; [fp:...]] &lt;qty&gt; &lt;window_min&gt; [cooldown_min]</code>"
+                    "\nReset: <code>/threshold reset global|&lt;service&gt; [fp:...]</code>"
+                )
+            else:
+                lines.append(
+                    "\nUso: <code>/threshold [global|&lt;serviço&gt; [fp:...]] &lt;qtd&gt; &lt;janela_min&gt; [cooldown_min]</code>"
+                    "\nReset: <code>/threshold reset global|&lt;serviço&gt; [fp:...]</code>"
+                )
             return "\n".join(lines)
 
         tokens = arg.split()
         if tokens[0].lower() == "reset":
             if len(tokens) < 2:
-                return "Uso: <code>/threshold reset global|&lt;serviço&gt; [fp:...]</code>"
+                return (
+                    "Usage: <code>/threshold reset global|&lt;service&gt; [fp:...]</code>"
+                    if en
+                    else "Uso: <code>/threshold reset global|&lt;serviço&gt; [fp:...]</code>"
+                )
             target = tokens[1]
             fp_arg = tokens[2] if len(tokens) >= 3 else "*"
             if target.lower() == "global":
@@ -306,10 +354,25 @@ class TelegramBot:
                 deleted = self.storage.delete_rule("service", target, fp_arg)
                 label = target
             if deleted:
-                return f"✅ Threshold removido para <code>{html.escape(label)}</code> (<code>{html.escape(fp_arg)}</code>)."
-            return f"ℹ️ Nenhum threshold encontrado para <code>{html.escape(label)}</code> (<code>{html.escape(fp_arg)}</code>)."
+                return (
+                    f"✅ Threshold removed for <code>{html.escape(label)}</code> (<code>{html.escape(fp_arg)}</code>)."
+                    if en
+                    else f"✅ Threshold removido para <code>{html.escape(label)}</code> (<code>{html.escape(fp_arg)}</code>)."
+                )
+            return (
+                f"ℹ️ No threshold found for <code>{html.escape(label)}</code> (<code>{html.escape(fp_arg)}</code>)."
+                if en
+                else f"ℹ️ Nenhum threshold encontrado para <code>{html.escape(label)}</code> (<code>{html.escape(fp_arg)}</code>)."
+            )
 
         if len(tokens) < 3:
+            if en:
+                return (
+                    "Invalid format. Use:\n"
+                    "• <code>/threshold global &lt;qty&gt; &lt;window_min&gt; [cooldown_min]</code>\n"
+                    "• <code>/threshold &lt;service&gt; &lt;qty&gt; &lt;window_min&gt; [cooldown_min]</code>\n"
+                    "• <code>/threshold &lt;service&gt; &lt;fp:...&gt; &lt;qty&gt; &lt;window_min&gt; [cooldown_min]</code>"
+                )
             return (
                 "Formato inválido. Use:\n"
                 "• <code>/threshold global &lt;qtd&gt; &lt;janela_min&gt; [cooldown_min]</code>\n"
@@ -326,16 +389,28 @@ class TelegramBot:
 
         rest = tokens[idx:]
         if len(rest) < 2:
-            return "Informe <code>&lt;qtd&gt; &lt;janela_min&gt;</code> (e opcionalmente <code>[cooldown_min]</code>)."
+            return (
+                "Provide <code>&lt;qty&gt; &lt;window_min&gt;</code> (and optionally <code>[cooldown_min]</code>)."
+                if en
+                else "Informe <code>&lt;qtd&gt; &lt;janela_min&gt;</code> (e opcionalmente <code>[cooldown_min]</code>)."
+            )
         try:
             qty = int(rest[0])
             win_min = int(rest[1])
             cd_min = int(rest[2]) if len(rest) >= 3 else self.config.error_cooldown_minutes
         except ValueError:
-            return "Valores numéricos inválidos em <code>/threshold</code>."
+            return (
+                "Invalid numeric values in <code>/threshold</code>."
+                if en
+                else "Valores numéricos inválidos em <code>/threshold</code>."
+            )
 
         if qty < 1 or win_min < 1 or cd_min < 0:
-            return "Use qtd >= 1, janela >= 1 e cooldown >= 0."
+            return (
+                "Use qty >= 1, window >= 1 and cooldown >= 0."
+                if en
+                else "Use qtd >= 1, janela >= 1 e cooldown >= 0."
+            )
 
         if target.lower() == "global":
             scope = "global"
@@ -352,9 +427,15 @@ class TelegramBot:
             threshold=qty,
             window_minutes=win_min,
             cooldown_minutes=cd_min,
-            reason="Ajustado via /threshold",
+            reason="Updated via /threshold" if en else "Ajustado via /threshold",
         )
         crit_calc = max(1, math.ceil(qty * self.config.critical_threshold_ratio))
+        if en:
+            return (
+                f"✅ Threshold updated on <code>{html.escape(svc_name)}</code> "
+                f"(<code>{html.escape(fp_arg)}</code>): <b>{qty}x in {win_min}m</b> "
+                f"(cooldown {cd_min}m | CRITICAL={crit_calc}x)."
+            )
         return (
             f"✅ Threshold atualizado em <code>{html.escape(svc_name)}</code> "
             f"(<code>{html.escape(fp_arg)}</code>): <b>{qty}x em {win_min}m</b> "
@@ -362,11 +443,25 @@ class TelegramBot:
         )
 
     def _handle_command(self, text: str) -> str:
+        en = is_english(self.config.language)
         parts = text.split(None, 1)
         cmd = parts[0].split("@", 1)[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else None
 
         if cmd in {"/ajuda", "/help", "/start"}:
+            if en:
+                return (
+                    "<b>CscTrackerMonitor — Commands</b>\n"
+                    "• <code>/status</code> — last 24h summary\n"
+                    "• <code>/errors [app]</code> (<code>/erros</code>) — top errors grouped by fingerprint\n"
+                    "• <code>/slow [app]</code> (<code>/lentos</code>) — slowest HTTP endpoints\n"
+                    "• <code>/http [app]</code> — HTTP status (2xx/4xx/5xx) and error endpoints\n"
+                    "• <code>/anomalies [app]</code> (<code>/anomalias</code>) — recent behavioral anomalies\n"
+                    "• <code>/rules</code> (<code>/regras</code>) — active suppression/threshold rules\n"
+                    "• <code>/threshold</code> — inspect or adjust global/service/fp thresholds\n"
+                    "• <b>Reply</b> to any alert — create or remove a rule via natural language\n"
+                    "• Free-text question in group — answers from SQLite summary + AI"
+                )
             return (
                 "<b>CscTrackerMonitor — Comandos</b>\n"
                 "• <code>/status</code> — resumo das últimas 24h\n"
@@ -389,11 +484,18 @@ class TelegramBot:
             summary = self.storage.get_status_summary(hours=24)
             rules = self.storage.list_active_rules()
             levels = summary["levels"]
-            lines = [
-                f"📊 <b>Status (últimas 24h)</b>",
-                f"🐳 Containers monitorados: <b>{self.get_monitored_count()}</b> | Regras ativas: <b>{len(rules)}</b>",
-                f"📝 Logs: ERROR={levels.get('ERROR', 0)} | CRITICAL={levels.get('CRITICAL', 0)} | WARN={levels.get('WARNING', 0)} | INFO={levels.get('INFO', 0)}",
-            ]
+            if en:
+                lines = [
+                    "📊 <b>Status (last 24h)</b>",
+                    f"🐳 Monitored containers: <b>{self.get_monitored_count()}</b> | Active rules: <b>{len(rules)}</b>",
+                    f"📝 Logs: ERROR={levels.get('ERROR', 0)} | CRITICAL={levels.get('CRITICAL', 0)} | WARN={levels.get('WARNING', 0)} | INFO={levels.get('INFO', 0)}",
+                ]
+            else:
+                lines = [
+                    "📊 <b>Status (últimas 24h)</b>",
+                    f"🐳 Containers monitorados: <b>{self.get_monitored_count()}</b> | Regras ativas: <b>{len(rules)}</b>",
+                    f"📝 Logs: ERROR={levels.get('ERROR', 0)} | CRITICAL={levels.get('CRITICAL', 0)} | WARN={levels.get('WARNING', 0)} | INFO={levels.get('INFO', 0)}",
+                ]
             if hosts:
                 hosts_txt = ", ".join(
                     f"{h['host_name']}={'UP' if h['online'] else 'DOWN'}({h['monitored_containers']})"
@@ -409,7 +511,8 @@ class TelegramBot:
                     f"4xx={cls.get('4xx', 0)} | 5xx={cls.get('5xx', 0)}"
                 )
             if summary["top_apps"]:
-                lines.append("\n<b>Top Apps / Serviços:</b>")
+                lines.append("\n<b>Top Apps / Services:</b>" if en else "\n<b>Top Apps / Serviços:</b>")
+                err_word = "errors" if en else "erros"
                 for app_row in summary["top_apps"][:5]:
                     svc = app_row.get("service_name") or ""
                     label = (
@@ -422,22 +525,26 @@ class TelegramBot:
                         label = f"[{h_row}] {label}"
                     lines.append(
                         f"• <code>{html.escape(label)}</code>: "
-                        f"{app_row['errors']} erros / {app_row['total']} logs"
+                        f"{app_row['errors']} {err_word} / {app_row['total']} logs"
                     )
             if summary["docker_events"]:
                 ev_str = ", ".join(
                     f"{e['event_type']}={e['total']}" for e in summary["docker_events"]
                 )
-                lines.append(f"\n⚙️ Eventos Docker: <code>{html.escape(ev_str)}</code>")
+                ev_title = "Docker Events" if en else "Eventos Docker"
+                lines.append(f"\n⚙️ {ev_title}: <code>{html.escape(ev_str)}</code>")
             return "\n".join(lines)
 
-        if cmd == "/erros":
+        if cmd in {"/erros", "/errors"}:
             multi_host = len(self.get_hosts_status() or []) > 1
             rows = self.storage.get_top_errors(hours=24, match_any=arg, limit=8)
             if not rows:
+                if en:
+                    suffix = f" for <code>{html.escape(arg)}</code>" if arg else ""
+                    return f"✅ No errors recorded in the last 24h{suffix}."
                 suffix = f" para <code>{html.escape(arg)}</code>" if arg else ""
                 return f"✅ Nenhum erro registrado nas últimas 24h{suffix}."
-            lines = ["🚨 <b>Top Erros (últimas 24h)</b>"]
+            lines = ["🚨 <b>Top Errors (last 24h)</b>" if en else "🚨 <b>Top Erros (últimas 24h)</b>"]
             for row in rows:
                 sample = (row["last_sample"] or "").splitlines()[0][:90]
                 svc = row.get("service_name") or ""
@@ -457,13 +564,20 @@ class TelegramBot:
                 )
             return "\n".join(lines)
 
-        if cmd == "/lentos":
+        if cmd in {"/lentos", "/slow"}:
             multi_host = len(self.get_hosts_status() or []) > 1
             rows = self.storage.get_slowest_endpoints(hours=24, match_any=arg, limit=8)
             if not rows:
+                if en:
+                    suffix = f" for <code>{html.escape(arg)}</code>" if arg else ""
+                    return f"ℹ️ No HTTP metrics in the last 24h{suffix}."
                 suffix = f" para <code>{html.escape(arg)}</code>" if arg else ""
                 return f"ℹ️ Sem métricas HTTP nas últimas 24h{suffix}."
-            lines = ["🐢 <b>Endpoints Mais Lentos (últimas 24h)</b>"]
+            lines = [
+                "🐢 <b>Slowest Endpoints (last 24h)</b>"
+                if en
+                else "🐢 <b>Endpoints Mais Lentos (últimas 24h)</b>"
+            ]
             for row in rows:
                 svc = row.get("service_name") or ""
                 label = (
@@ -483,15 +597,16 @@ class TelegramBot:
                 )
             return "\n".join(lines)
 
-        if cmd == "/regras":
+        if cmd in {"/regras", "/rules"}:
             rules = self.storage.list_active_rules()
             if not rules:
-                return "ℹ️ Nenhuma regra ativa no momento."
-            lines = ["🛡️ <b>Regras Ativas</b>"]
+                return "ℹ️ No active rules at the moment." if en else "ℹ️ Nenhuma regra ativa no momento."
+            lines = ["🛡️ <b>Active Rules</b>" if en else "🛡️ <b>Regras Ativas</b>"]
             for r in rules[:15]:
                 detail = ""
                 if r["action"] == "snooze" and r.get("expires_at"):
-                    detail = f" até {r['expires_at']}"
+                    until_word = "until" if en else "até"
+                    detail = f" {until_word} {r['expires_at']}"
                 elif r["action"] == "threshold":
                     detail = f" ({r['threshold']}x/{r['window_minutes']}m)"
                 r_host = r.get("host_name") or "*"
@@ -500,7 +615,8 @@ class TelegramBot:
                     if r.get("scope") == "host_service" and r_host not in {"*", ""}
                     else r["service_name"]
                 )
-                r_fp = "[todos:*]" if r["fingerprint"] == "*" else r["fingerprint"]
+                all_fp_lbl = "[all:*]" if en else "[todos:*]"
+                r_fp = all_fp_lbl if r["fingerprint"] == "*" else r["fingerprint"]
                 lines.append(
                     f"• <b>{html.escape(r['action'])}</b> "
                     f"<code>{html.escape(target_label)}</code> "
@@ -508,7 +624,7 @@ class TelegramBot:
                 )
             return "\n".join(lines)
 
-        if cmd == "/anomalias":
+        if cmd in {"/anomalias", "/anomalies"}:
             multi_host = len(self.get_hosts_status() or []) > 1
             anomalies = self.get_recent_anomalies() or []
             if arg:
@@ -521,9 +637,12 @@ class TelegramBot:
                     or str(a.get("host_name", "")).lower() == needle
                 ]
             if not anomalies:
+                if en:
+                    suffix = f" for <code>{html.escape(arg)}</code>" if arg else ""
+                    return f"✅ No anomalies detected since last boot{suffix}."
                 suffix = f" para <code>{html.escape(arg)}</code>" if arg else ""
                 return f"✅ Nenhuma anomalia detectada desde o último boot{suffix}."
-            lines = ["📈 <b>Anomalias Recentes</b>"]
+            lines = ["📈 <b>Recent Anomalies</b>" if en else "📈 <b>Anomalias Recentes</b>"]
             for a in anomalies[:10]:
                 app_n = str(a.get("app_name") or "")
                 svc_n = str(a.get("service_name") or "")
@@ -544,26 +663,41 @@ class TelegramBot:
             http_sum = self.storage.get_http_status_summary(hours=24, match_any=arg)
             total_reqs = http_sum.get("total_requests", 0)
             if total_reqs == 0:
+                if en:
+                    suffix = f" for <code>{html.escape(arg)}</code>" if arg else ""
+                    return f"ℹ️ No HTTP metrics in the last 24h{suffix}."
                 suffix = f" para <code>{html.escape(arg)}</code>" if arg else ""
                 return f"ℹ️ Sem métricas HTTP nas últimas 24h{suffix}."
             cls = http_sum.get("classes") or {}
             codes = http_sum.get("codes") or {}
             header_suffix = f" ({html.escape(arg)})" if arg else ""
-            lines = [
-                f"🌐 <b>Status HTTP (últimas 24h){header_suffix}</b>",
-                f"Total: <b>{total_reqs}</b> | 2xx={cls.get('2xx', 0)} | "
-                f"3xx={cls.get('3xx', 0)} | 4xx={cls.get('4xx', 0)} | 5xx={cls.get('5xx', 0)}",
-            ]
+            if en:
+                lines = [
+                    f"🌐 <b>HTTP Status (last 24h){header_suffix}</b>",
+                    f"Total: <b>{total_reqs}</b> | 2xx={cls.get('2xx', 0)} | "
+                    f"3xx={cls.get('3xx', 0)} | 4xx={cls.get('4xx', 0)} | 5xx={cls.get('5xx', 0)}",
+                ]
+            else:
+                lines = [
+                    f"🌐 <b>Status HTTP (últimas 24h){header_suffix}</b>",
+                    f"Total: <b>{total_reqs}</b> | 2xx={cls.get('2xx', 0)} | "
+                    f"3xx={cls.get('3xx', 0)} | 4xx={cls.get('4xx', 0)} | 5xx={cls.get('5xx', 0)}",
+                ]
             if codes:
                 top_codes = ", ".join(
                     f"{k}: {v}" for k, v in list(codes.items())[:8]
                 )
-                lines.append(f"Códigos: <code>{html.escape(top_codes)}</code>")
+                codes_lbl = "Codes" if en else "Códigos"
+                lines.append(f"{codes_lbl}: <code>{html.escape(top_codes)}</code>")
             err_eps = self.storage.get_http_error_endpoints(
                 hours=24, match_any=arg, limit=8
             )
             if err_eps:
-                lines.append("\n<b>Top Endpoints com Erros (4xx/5xx):</b>")
+                lines.append(
+                    "\n<b>Top Endpoints with Errors (4xx/5xx):</b>"
+                    if en
+                    else "\n<b>Top Endpoints com Erros (4xx/5xx):</b>"
+                )
                 for ep in err_eps:
                     svc = ep.get("service_name") or ""
                     label = (
@@ -585,9 +719,15 @@ class TelegramBot:
                         f"reqs={ep['total_requests']} | avg=<code>{ep['avg_seconds']:.3f}s</code>{codes_note}"
                     )
             else:
-                lines.append("\n✅ Nenhum endpoint com erro 4xx/5xx nas últimas 24h.")
+                lines.append(
+                    "\n✅ No endpoints with 4xx/5xx errors in the last 24h."
+                    if en
+                    else "\n✅ Nenhum endpoint com erro 4xx/5xx nas últimas 24h."
+                )
             return "\n".join(lines)
 
+        if en:
+            return "Unknown command. Use /help to see available commands."
         return "Comando não reconhecido. Use /ajuda para ver os comandos disponíveis."
 
     def _send_reply(

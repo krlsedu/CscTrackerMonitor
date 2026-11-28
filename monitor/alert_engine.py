@@ -12,6 +12,7 @@ import requests
 
 from monitor.ai_provider import AIProvider
 from monitor.config import MonitorConfig
+from monitor.i18n import is_english
 from monitor.metrics import MonitorMetrics
 from monitor.parser import sanitize_sensitive_data
 from monitor.storage import MonitorStorage
@@ -331,16 +332,19 @@ class AlertEngine:
         safe_level = html.escape((level or "ERROR").upper(), quote=False)
         safe_fp = html.escape(fingerprint, quote=False)
 
+        en = is_english(self.config.language)
         prefix = ""
         if reason == "first_seen_noise":
-            prefix = "🆕 <b>[1º Registro]</b> "
+            prefix = "🆕 <b>[1st Occurrence]</b> " if en else "🆕 <b>[1º Registro]</b> "
         elif reason == "storm_suppressed":
-            prefix = "⛈️ <b>[Tempestade]</b> "
+            prefix = "⛈️ <b>[Storm]</b> " if en else "⛈️ <b>[Tempestade]</b> "
         emoji = "🚨" if safe_level == "CRITICAL" else "⚠️"
-        header_lines = [f"{prefix}{emoji} <b>{safe_level}</b> em <code>{safe_app}</code>"]
+        in_word = "in" if en else "em"
+        header_lines = [f"{prefix}{emoji} <b>{safe_level}</b> {in_word} <code>{safe_app}</code>"]
         header_lines.append(f"🖥️ Host: <code>{safe_host}</code>")
         if svc and svc != app_name:
-            header_lines.append(f"🧩 Serviço: <code>{safe_svc}</code>")
+            svc_lbl = "Service" if en else "Serviço"
+            header_lines.append(f"🧩 {svc_lbl}: <code>{safe_svc}</code>")
         if container_name and container_name not in {app_name, svc}:
             header_lines.append(f"🐳 Container: <code>{safe_container}</code>")
         if count > 1 or reason in {
@@ -349,7 +353,12 @@ class AlertEngine:
             "known_threshold",
             "rule_threshold",
         }:
-            header_lines.append(f"🔁 Recorrência: {count}x na janela")
+            rec_line = (
+                f"🔁 Recurrence: {count}x in window"
+                if en
+                else f"🔁 Recorrência: {count}x na janela"
+            )
+            header_lines.append(rec_line)
 
         header = "\n".join(header_lines)
         footer = f"🔖 {safe_fp} | svc:{safe_svc} | host:{safe_host}"
@@ -360,7 +369,8 @@ class AlertEngine:
                 sanitize_sensitive_data(ai_summary.strip()), quote=False
             )
             clean_ai = truncate_escaped_html(clean_ai, 900)
-            ai_section = f"\n\n🤖 <b>Triagem IA:</b>\n{clean_ai}"
+            ai_title = "AI Triage" if en else "Triagem IA"
+            ai_section = f"\n\n🤖 <b>{ai_title}:</b>\n{clean_ai}"
 
         fixed_template = f"{header}\n\n<pre></pre>{ai_section}\n\n{footer}"
         body_budget = TELEGRAM_MAX_LEN - len(fixed_template)
@@ -557,23 +567,41 @@ class AlertEngine:
 
         dispatched = False
         if send_storm_notice and self.telegram_enabled:
+            en = is_english(self.config.language)
             safe_host = html.escape(host, quote=False)
             safe_svc = html.escape(svc, quote=False)
-            scope_desc = (
-                f"serviço <code>{safe_svc}</code> (Host: <code>{safe_host}</code>)"
-                if storm_scope == "service"
-                else "canal principal (global)"
-            )
-            noise_hint = (
-                " Os excedentes foram redirecionados para o grupo silenciado."
-                if self.noise_telegram_enabled
-                else " Os excedentes permanecem registrados no SQLite (/erros) e Prometheus."
-            )
-            storm_text = (
-                f"⛈️ <b>TEMPESTADE DE ALERTAS</b>\n"
-                f"Limite de <b>{limit_val} alertas em {win_min}m</b> atingido para {scope_desc}.\n"
-                f"Alertas individuais suprimidos temporariamente neste grupo.{noise_hint}"
-            )
+            if en:
+                scope_desc = (
+                    f"service <code>{safe_svc}</code> (Host: <code>{safe_host}</code>)"
+                    if storm_scope == "service"
+                    else "main channel (global)"
+                )
+                noise_hint = (
+                    " Excess alerts were routed to the muted group."
+                    if self.noise_telegram_enabled
+                    else " Excess events remain recorded in SQLite (/errors) and Prometheus."
+                )
+                storm_text = (
+                    f"⛈️ <b>ALERT STORM</b>\n"
+                    f"Limit of <b>{limit_val} alerts in {win_min}m</b> reached for {scope_desc}.\n"
+                    f"Individual alerts temporarily suppressed in this group.{noise_hint}"
+                )
+            else:
+                scope_desc = (
+                    f"serviço <code>{safe_svc}</code> (Host: <code>{safe_host}</code>)"
+                    if storm_scope == "service"
+                    else "canal principal (global)"
+                )
+                noise_hint = (
+                    " Os excedentes foram redirecionados para o grupo silenciado."
+                    if self.noise_telegram_enabled
+                    else " Os excedentes permanecem registrados no SQLite (/erros) e Prometheus."
+                )
+                storm_text = (
+                    f"⛈️ <b>TEMPESTADE DE ALERTAS</b>\n"
+                    f"Limite de <b>{limit_val} alertas em {win_min}m</b> atingido para {scope_desc}.\n"
+                    f"Alertas individuais suprimidos temporariamente neste grupo.{noise_hint}"
+                )
             self._submit_dispatch(
                 f"storm-{svc[:12]}",
                 lambda: (
@@ -627,10 +655,13 @@ class AlertEngine:
         safe_title = html.escape(title, quote=False)
         safe_fp = html.escape(fingerprint, quote=False)
 
-        header_lines = [f"<b>{safe_title}</b> em <code>{safe_app}</code>"]
+        en = is_english(self.config.language)
+        in_word = "in" if en else "em"
+        header_lines = [f"<b>{safe_title}</b> {in_word} <code>{safe_app}</code>"]
         header_lines.append(f"🖥️ Host: <code>{safe_host}</code>")
         if svc and svc != app_name:
-            header_lines.append(f"🧩 Serviço: <code>{safe_svc}</code>")
+            svc_lbl = "Service" if en else "Serviço"
+            header_lines.append(f"🧩 {svc_lbl}: <code>{safe_svc}</code>")
         if container_name and container_name not in {app_name, svc}:
             header_lines.append(f"🐳 Container: <code>{html.escape(container_name, quote=False)}</code>")
 
@@ -643,7 +674,8 @@ class AlertEngine:
                 sanitize_sensitive_data(ai_summary.strip()), quote=False
             )
             clean_ai = truncate_escaped_html(clean_ai, 900)
-            ai_section = f"\n\n🤖 <b>Triagem IA:</b>\n{clean_ai}"
+            ai_title = "AI Triage" if en else "Triagem IA"
+            ai_section = f"\n\n🤖 <b>{ai_title}:</b>\n{clean_ai}"
 
         fixed_template = f"{header}\n\n<pre></pre>{ai_section}\n\n{footer}"
         body_budget = TELEGRAM_MAX_LEN - len(fixed_template)

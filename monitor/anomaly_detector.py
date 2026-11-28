@@ -8,6 +8,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from monitor.alert_engine import AlertEngine
 from monitor.config import MonitorConfig
+from monitor.i18n import is_english
 from monitor.metrics import MonitorMetrics
 from monitor.storage import MonitorStorage
 
@@ -206,6 +207,7 @@ class AnomalyDetector:
 
         emitted: List[dict] = []
         win_min = self.config.anomaly_window_minutes
+        en = is_english(self.config.language)
 
         # 1 & 2. Log & Error Spikes (time-of-day baseline + historical p99 + floor + warm-up)
         if warmed_up:
@@ -255,7 +257,11 @@ class AnomalyDetector:
                     peak_note = f", p99={p99_total:.0f}" if p99_total > 0 else ""
                     if sev_streak >= consec_req:
                         summary = (
-                            f"Volume severo de logs ({sev_streak} ciclos) em {win_min}m: "
+                            f"Severe log volume ({sev_streak} cycles) in {win_min}m: "
+                            f"current={rec_total} logs | hourly baseline={base_total:.1f}"
+                            f"{peak_note} (limit={log_limit:.0f}, severe={severe_log_limit:.0f})"
+                            if en
+                            else f"Volume severo de logs ({sev_streak} ciclos) em {win_min}m: "
                             f"atual={rec_total} logs | baseline faixa horária={base_total:.1f}"
                             f"{peak_note} (limite={log_limit:.0f}, severo={severe_log_limit:.0f})"
                         )
@@ -263,7 +269,7 @@ class AnomalyDetector:
                             app_name=app,
                             service_name=svc,
                             anomaly_type="log_spike_severe",
-                            title="🔥 LOOP/SPIKE SEVERO [log_spike 5x]",
+                            title="🔥 SEVERE LOOP/SPIKE [log_spike 5x]" if en else "🔥 LOOP/SPIKE SEVERO [log_spike 5x]",
                             summary_text=summary,
                             level="ERROR",
                             now_utc=now,
@@ -274,7 +280,10 @@ class AnomalyDetector:
                             emitted.append(rec)
                     elif streak >= consec_req:
                         summary = (
-                            f"Volume de logs em {win_min}m ({streak} ciclos): atual={rec_total} logs | "
+                            f"Log volume in {win_min}m ({streak} cycles): current={rec_total} logs | "
+                            f"hourly baseline={base_total:.1f}{peak_note} (limit={log_limit:.0f})"
+                            if en
+                            else f"Volume de logs em {win_min}m ({streak} ciclos): atual={rec_total} logs | "
                             f"baseline faixa horária={base_total:.1f}{peak_note} "
                             f"(limite={log_limit:.0f})"
                         )
@@ -282,7 +291,7 @@ class AnomalyDetector:
                             app_name=app,
                             service_name=svc,
                             anomaly_type="log_spike",
-                            title="📈 ANOMALIA [log_spike]",
+                            title="📈 ANOMALY [log_spike]" if en else "📈 ANOMALIA [log_spike]",
                             summary_text=summary,
                             level="WARNING",
                             now_utc=now,
@@ -303,7 +312,10 @@ class AnomalyDetector:
                     if rec_err >= err_limit:
                         err_peak_note = f", p99={p99_err:.0f}" if p99_err > 0 else ""
                         summary = (
-                            f"Erros (ERROR+CRITICAL) em {win_min}m: atual={rec_err} | "
+                            f"Errors (ERROR+CRITICAL) in {win_min}m: current={rec_err} | "
+                            f"hourly baseline={base_err:.1f}{err_peak_note} (limit={err_limit:.0f})"
+                            if en
+                            else f"Erros (ERROR+CRITICAL) em {win_min}m: atual={rec_err} | "
                             f"baseline faixa horária={base_err:.1f}{err_peak_note} "
                             f"(limite={err_limit:.0f})"
                         )
@@ -311,7 +323,7 @@ class AnomalyDetector:
                             app_name=app,
                             service_name=svc,
                             anomaly_type="error_spike",
-                            title="🔥 ANOMALIA [error_spike]",
+                            title="🔥 ANOMALY [error_spike]" if en else "🔥 ANOMALIA [error_spike]",
                             summary_text=summary,
                             level="ERROR",
                             now_utc=now,
@@ -374,8 +386,9 @@ class AnomalyDetector:
                     v_sev_streak = 0
                     self._http_vol_spike_severe_streaks.pop(s_key, None)
 
+                top_ep_lbl = "top endpoint" if en else "endpoint mais acessado"
                 top_ep_note = (
-                    f" | endpoint mais acessado: {row['top_method']} {row['top_path']} "
+                    f" | {top_ep_lbl}: {row['top_method']} {row['top_path']} "
                     f"({row['top_reqs']} reqs)"
                     if row.get("top_path")
                     else ""
@@ -383,7 +396,12 @@ class AnomalyDetector:
                 vol_p99_note = f", p99={p99_reqs:.0f}" if p99_reqs > 0 else ""
                 if v_sev_streak >= vol_consec_req:
                     summary = (
-                        f"Volume severo HTTP ({v_sev_streak} ciclos) em {win_min}m: "
+                        f"Severe HTTP volume ({v_sev_streak} cycles) in {win_min}m: "
+                        f"current={reqs} reqs | hourly baseline={base_reqs:.1f}"
+                        f"{vol_p99_note} (limit={vol_limit:.0f}, severe={severe_vol_limit:.0f})"
+                        f"{top_ep_note}"
+                        if en
+                        else f"Volume severo HTTP ({v_sev_streak} ciclos) em {win_min}m: "
                         f"atual={reqs} reqs | baseline faixa horária={base_reqs:.1f}"
                         f"{vol_p99_note} (limite={vol_limit:.0f}, severo={severe_vol_limit:.0f})"
                         f"{top_ep_note}"
@@ -392,7 +410,7 @@ class AnomalyDetector:
                         app_name=app,
                         service_name=svc,
                         anomaly_type="http_volume_spike_severe",
-                        title="🔥 PICO SEVERO HTTP [volume 5x]",
+                        title="🔥 SEVERE HTTP SPIKE [volume 5x]" if en else "🔥 PICO SEVERO HTTP [volume 5x]",
                         summary_text=summary,
                         level="ERROR",
                         now_utc=now,
@@ -403,7 +421,11 @@ class AnomalyDetector:
                         emitted.append(rec)
                 elif v_streak >= vol_consec_req:
                     summary = (
-                        f"Volume HTTP em {win_min}m ({v_streak} ciclos): atual={reqs} reqs | "
+                        f"HTTP volume in {win_min}m ({v_streak} cycles): current={reqs} reqs | "
+                        f"hourly baseline={base_reqs:.1f}{vol_p99_note} "
+                        f"(limit={vol_limit:.0f}){top_ep_note}"
+                        if en
+                        else f"Volume HTTP em {win_min}m ({v_streak} ciclos): atual={reqs} reqs | "
                         f"baseline faixa horária={base_reqs:.1f}{vol_p99_note} "
                         f"(limite={vol_limit:.0f}){top_ep_note}"
                     )
@@ -411,7 +433,7 @@ class AnomalyDetector:
                         app_name=app,
                         service_name=svc,
                         anomaly_type="http_volume_spike",
-                        title="📈 ANOMALIA HTTP [volume]",
+                        title="📈 HTTP ANOMALY [volume]" if en else "📈 ANOMALIA HTTP [volume]",
                         summary_text=summary,
                         level="WARNING",
                         now_utc=now,
@@ -424,8 +446,9 @@ class AnomalyDetector:
             if reqs < min_reqs:
                 continue
 
+            worst_ep_lbl = "worst endpoint" if en else "pior endpoint"
             ep_note = (
-                f" | pior endpoint: {row['worst_method']} {row['worst_path']} "
+                f" | {worst_ep_lbl}: {row['worst_method']} {row['worst_path']} "
                 f"({row['worst_avg_sec']:.2f}s)"
                 if row.get("worst_path")
                 else ""
@@ -442,7 +465,11 @@ class AnomalyDetector:
                 if row["recent_avg_sec"] >= lat_limit * esc_factor:
                     service_latency_level[(h_name, app, svc)] = "ERROR"
                     summary = (
-                        f"Latência HTTP severa em {win_min}m: {row['recent_avg_sec']:.2f}s | "
+                        f"Severe HTTP latency in {win_min}m: {row['recent_avg_sec']:.2f}s | "
+                        f"baseline={row['hist_avg_sec']:.2f}s{lat_peak_note} "
+                        f"(limit={lat_limit:.2f}s, severe={lat_limit * esc_factor:.2f}s, reqs={reqs}){ep_note}"
+                        if en
+                        else f"Latência HTTP severa em {win_min}m: {row['recent_avg_sec']:.2f}s | "
                         f"baseline={row['hist_avg_sec']:.2f}s{lat_peak_note} "
                         f"(limite={lat_limit:.2f}s, severo={lat_limit * esc_factor:.2f}s, reqs={reqs}){ep_note}"
                     )
@@ -450,7 +477,7 @@ class AnomalyDetector:
                         app_name=app,
                         service_name=svc,
                         anomaly_type="http_latency_severe",
-                        title="🚨 DEGRADAÇÃO SEVERA HTTP [latência 5x]",
+                        title="🚨 SEVERE HTTP DEGRADATION [latency 5x]" if en else "🚨 DEGRADAÇÃO SEVERA HTTP [latência 5x]",
                         summary_text=summary,
                         level="ERROR",
                         now_utc=now,
@@ -462,7 +489,11 @@ class AnomalyDetector:
                 elif row["recent_avg_sec"] >= lat_limit:
                     service_latency_level[(h_name, app, svc)] = "WARNING"
                     summary = (
-                        f"Latência HTTP média em {win_min}m: {row['recent_avg_sec']:.2f}s | "
+                        f"Average HTTP latency in {win_min}m: {row['recent_avg_sec']:.2f}s | "
+                        f"baseline={row['hist_avg_sec']:.2f}s{lat_peak_note} "
+                        f"(limit={lat_limit:.2f}s, reqs={reqs}){ep_note}"
+                        if en
+                        else f"Latência HTTP média em {win_min}m: {row['recent_avg_sec']:.2f}s | "
                         f"baseline={row['hist_avg_sec']:.2f}s{lat_peak_note} "
                         f"(limite={lat_limit:.2f}s, reqs={reqs}){ep_note}"
                     )
@@ -470,7 +501,7 @@ class AnomalyDetector:
                         app_name=app,
                         service_name=svc,
                         anomaly_type="http_latency",
-                        title="🐢 DEGRADAÇÃO HTTP [latência]",
+                        title="🐢 HTTP DEGRADATION [latency]" if en else "🐢 DEGRADAÇÃO HTTP [latência]",
                         summary_text=summary,
                         level="WARNING",
                         now_utc=now,
@@ -483,14 +514,16 @@ class AnomalyDetector:
             pct_5xx = (100.0 * row["recent_5xx"]) / reqs
             if row["recent_5xx"] >= 3 and pct_5xx >= self.config.anomaly_http_5xx_pct:
                 summary = (
-                    f"Taxa HTTP 5xx em {win_min}m: {pct_5xx:.1f}% "
+                    f"HTTP 5xx rate in {win_min}m: {pct_5xx:.1f}% ({row['recent_5xx']}/{reqs} reqs){ep_note}"
+                    if en
+                    else f"Taxa HTTP 5xx em {win_min}m: {pct_5xx:.1f}% "
                     f"({row['recent_5xx']}/{reqs} reqs){ep_note}"
                 )
                 rec = self._emit_anomaly(
                     app_name=app,
                     service_name=svc,
                     anomaly_type="http_5xx_spike",
-                    title="🚨 DEGRADAÇÃO HTTP [5xx]",
+                    title="🚨 HTTP DEGRADATION [5xx]" if en else "🚨 DEGRADAÇÃO HTTP [5xx]",
                     summary_text=summary,
                     level="ERROR",
                     now_utc=now,
@@ -508,14 +541,17 @@ class AnomalyDetector:
                     severe_4xx_pct = min(90.0, max(limit_4xx * 2.0, 80.0))
                     if row["recent_4xx"] >= 50 and pct_4xx >= severe_4xx_pct:
                         summary = (
-                            f"Taxa HTTP 4xx severa em {win_min}m: {pct_4xx:.1f}% "
+                            f"Severe HTTP 4xx rate in {win_min}m: {pct_4xx:.1f}% "
+                            f"({row['recent_4xx']}/{reqs} reqs) | baseline={base_4xx_pct:.1f}%{ep_note}"
+                            if en
+                            else f"Taxa HTTP 4xx severa em {win_min}m: {pct_4xx:.1f}% "
                             f"({row['recent_4xx']}/{reqs} reqs) | baseline={base_4xx_pct:.1f}%{ep_note}"
                         )
                         rec = self._emit_anomaly(
                             app_name=app,
                             service_name=svc,
                             anomaly_type="http_4xx_spike_severe",
-                            title="🚨 DEGRADAÇÃO SEVERA HTTP [4xx]",
+                            title="🚨 SEVERE HTTP DEGRADATION [4xx]" if en else "🚨 DEGRADAÇÃO SEVERA HTTP [4xx]",
                             summary_text=summary,
                             level="ERROR",
                             now_utc=now,
@@ -524,7 +560,10 @@ class AnomalyDetector:
                         )
                     else:
                         summary = (
-                            f"Taxa HTTP 4xx em {win_min}m: {pct_4xx:.1f}% "
+                            f"HTTP 4xx rate in {win_min}m: {pct_4xx:.1f}% "
+                            f"({row['recent_4xx']}/{reqs} reqs) | baseline={base_4xx_pct:.1f}%{ep_note}"
+                            if en
+                            else f"Taxa HTTP 4xx em {win_min}m: {pct_4xx:.1f}% "
                             f"({row['recent_4xx']}/{reqs} reqs) | "
                             f"baseline={base_4xx_pct:.1f}%{ep_note}"
                         )
@@ -532,7 +571,7 @@ class AnomalyDetector:
                             app_name=app,
                             service_name=svc,
                             anomaly_type="http_4xx_spike",
-                            title="⚠️ DEGRADAÇÃO HTTP [4xx]",
+                            title="⚠️ HTTP DEGRADATION [4xx]" if en else "⚠️ DEGRADAÇÃO HTTP [4xx]",
                             summary_text=summary,
                             level="WARNING",
                             now_utc=now,
@@ -579,7 +618,12 @@ class AnomalyDetector:
 
                 if er["recent_avg_sec"] >= ep_sev_limit and svc_lat_lvl != "ERROR":
                     summary = (
-                        f"Latência severa em {ep_label} ({win_min}m): {er['recent_avg_sec']:.2f}s | "
+                        f"Severe latency on {ep_label} ({win_min}m): {er['recent_avg_sec']:.2f}s | "
+                        f"max={er['recent_max_sec']:.2f}s, baseline={er['hist_avg_sec']:.2f}s"
+                        f"{ep_p99_note} (limit={ep_lat_limit:.2f}s, severe={ep_sev_limit:.2f}s, "
+                        f"reqs={er['recent_reqs']})"
+                        if en
+                        else f"Latência severa em {ep_label} ({win_min}m): {er['recent_avg_sec']:.2f}s | "
                         f"máx={er['recent_max_sec']:.2f}s, baseline={er['hist_avg_sec']:.2f}s"
                         f"{ep_p99_note} (limite={ep_lat_limit:.2f}s, severo={ep_sev_limit:.2f}s, "
                         f"reqs={er['recent_reqs']})"
@@ -588,7 +632,7 @@ class AnomalyDetector:
                         app_name=app,
                         service_name=svc,
                         anomaly_type="http_endpoint_latency_severe",
-                        title="🚨 DEGRADAÇÃO SEVERA ENDPOINT [latência 5x]",
+                        title="🚨 SEVERE ENDPOINT DEGRADATION [latency 5x]" if en else "🚨 DEGRADAÇÃO SEVERA ENDPOINT [latência 5x]",
                         summary_text=summary,
                         level="ERROR",
                         now_utc=now,
@@ -600,7 +644,11 @@ class AnomalyDetector:
                         emitted.append(rec)
                 elif er["recent_avg_sec"] >= ep_lat_limit and svc_lat_lvl not in {"WARNING", "ERROR"}:
                     summary = (
-                        f"Latência média em {ep_label} ({win_min}m): {er['recent_avg_sec']:.2f}s | "
+                        f"Average latency on {ep_label} ({win_min}m): {er['recent_avg_sec']:.2f}s | "
+                        f"max={er['recent_max_sec']:.2f}s, baseline={er['hist_avg_sec']:.2f}s"
+                        f"{ep_p99_note} (limit={ep_lat_limit:.2f}s, reqs={er['recent_reqs']})"
+                        if en
+                        else f"Latência média em {ep_label} ({win_min}m): {er['recent_avg_sec']:.2f}s | "
                         f"máx={er['recent_max_sec']:.2f}s, baseline={er['hist_avg_sec']:.2f}s"
                         f"{ep_p99_note} (limite={ep_lat_limit:.2f}s, reqs={er['recent_reqs']})"
                     )
@@ -608,7 +656,7 @@ class AnomalyDetector:
                         app_name=app,
                         service_name=svc,
                         anomaly_type="http_endpoint_latency",
-                        title="🐢 DEGRADAÇÃO ENDPOINT [latência]",
+                        title="🐢 ENDPOINT DEGRADATION [latency]" if en else "🐢 DEGRADAÇÃO ENDPOINT [latência]",
                         summary_text=summary,
                         level="WARNING",
                         now_utc=now,
@@ -694,11 +742,18 @@ class AnomalyDetector:
                             d_sev_streak = 0
                             self._http_vol_drop_severe_streaks.pop(s_key, None)
 
-                        day_label = "fim de semana" if dr.get("is_weekend") else "dia útil"
+                        if en:
+                            day_label = "weekend" if dr.get("is_weekend") else "weekday"
+                        else:
+                            day_label = "fim de semana" if dr.get("is_weekend") else "dia útil"
                         drop_pct = max(0.0, (1.0 - (rec_reqs / base_reqs)) * 100.0)
                         if d_sev_streak >= drop_sev_consec:
                             summary = (
-                                f"Queda severa de tráfego HTTP ({d_sev_streak} ciclos, {day_label}) em {win_min}m: "
+                                f"Severe HTTP traffic drop ({d_sev_streak} cycles, {day_label}) in {win_min}m: "
+                                f"current={rec_reqs} reqs (-{drop_pct:.0f}%) | baseline={base_reqs:.1f}, "
+                                f"p05={p05_reqs:.0f}"
+                                if en
+                                else f"Queda severa de tráfego HTTP ({d_sev_streak} ciclos, {day_label}) em {win_min}m: "
                                 f"atual={rec_reqs} reqs (-{drop_pct:.0f}%) | baseline={base_reqs:.1f}, "
                                 f"p05={p05_reqs:.0f}"
                             )
@@ -706,7 +761,7 @@ class AnomalyDetector:
                                 app_name=app,
                                 service_name=svc,
                                 anomaly_type="http_volume_drop_severe",
-                                title="🚨 QUEDA SEVERA HTTP [volume]",
+                                title="🚨 SEVERE HTTP DROP [volume]" if en else "🚨 QUEDA SEVERA HTTP [volume]",
                                 summary_text=summary,
                                 level="ERROR",
                                 now_utc=now,
@@ -718,7 +773,11 @@ class AnomalyDetector:
                                 emitted.append(rec)
                         elif d_streak >= drop_consec:
                             summary = (
-                                f"Queda de volume HTTP ({d_streak} ciclos, {day_label}) em {win_min}m: "
+                                f"HTTP volume drop ({d_streak} cycles, {day_label}) in {win_min}m: "
+                                f"current={rec_reqs} reqs (-{drop_pct:.0f}%) | baseline={base_reqs:.1f}, "
+                                f"p05={p05_reqs:.0f}"
+                                if en
+                                else f"Queda de volume HTTP ({d_streak} ciclos, {day_label}) em {win_min}m: "
                                 f"atual={rec_reqs} reqs (-{drop_pct:.0f}%) | baseline={base_reqs:.1f}, "
                                 f"p05={p05_reqs:.0f}"
                             )
@@ -726,7 +785,7 @@ class AnomalyDetector:
                                 app_name=app,
                                 service_name=svc,
                                 anomaly_type="http_volume_drop",
-                                title="📉 QUEDA DE VOLUME HTTP",
+                                title="📉 HTTP VOLUME DROP" if en else "📉 QUEDA DE VOLUME HTTP",
                                 summary_text=summary,
                                 level="WARNING",
                                 now_utc=now,
@@ -755,7 +814,11 @@ class AnomalyDetector:
             eff = row["effective_restarts"]
             if eff >= self.config.anomaly_restart_threshold:
                 summary = (
-                    f"Container {row['container_name']} reiniciou {eff}x nos últimos "
+                    f"Container {row['container_name']} restarted {eff}x in the last "
+                    f"{self.config.anomaly_restart_window_minutes}m "
+                    f"(die={row['die_count']}, restart={row['restart_count']})"
+                    if en
+                    else f"Container {row['container_name']} reiniciou {eff}x nos últimos "
                     f"{self.config.anomaly_restart_window_minutes}m "
                     f"(die={row['die_count']}, restart={row['restart_count']})"
                 )
@@ -834,14 +897,17 @@ class AnomalyDetector:
 
                 if is_severe_silence:
                     summary = (
-                        f"Silêncio prolongado (>= {severe_silence_min}m / 5x) sem nenhum log ou HTTP "
+                        f"Prolonged silence (>= {severe_silence_min}m / 5x) with no logs or HTTP traffic "
+                        f"even though container {cname} is running"
+                        if en
+                        else f"Silêncio prolongado (>= {severe_silence_min}m / 5x) sem nenhum log ou HTTP "
                         f"apesar do container {cname} estar em execução"
                     )
                     rec = self._emit_anomaly(
                         app_name=app,
                         service_name=svc,
                         anomaly_type="silence_severe",
-                        title="🚨 SILÊNCIO PROLONGADO [5x]",
+                        title="🚨 PROLONGED SILENCE [5x]" if en else "🚨 SILÊNCIO PROLONGADO [5x]",
                         summary_text=summary,
                         level="ERROR",
                         now_utc=now,
@@ -851,14 +917,17 @@ class AnomalyDetector:
                     )
                 else:
                     summary = (
-                        f"Serviço opt-in sem nenhum log ou requisição HTTP há >= {silence_min}m "
+                        f"Opt-in service with no logs or HTTP requests for >= {silence_min}m "
+                        f"even though container {cname} is running"
+                        if en
+                        else f"Serviço opt-in sem nenhum log ou requisição HTTP há >= {silence_min}m "
                         f"apesar do container {cname} estar em execução"
                     )
                     rec = self._emit_anomaly(
                         app_name=app,
                         service_name=svc,
                         anomaly_type="silence",
-                        title="🔇 SILÊNCIO SÚBITO",
+                        title="🔇 SUDDEN SILENCE" if en else "🔇 SILÊNCIO SÚBITO",
                         summary_text=summary,
                         level="WARNING",
                         now_utc=now,

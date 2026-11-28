@@ -11,6 +11,7 @@ import docker
 
 from monitor.alert_engine import AlertEngine
 from monitor.config import MonitorConfig
+from monitor.i18n import is_english
 from monitor.metrics import MonitorMetrics
 from monitor.parser import (
     MultilineBuffer,
@@ -94,19 +95,37 @@ def should_monitor_container(
     return True
 
 
-def is_critical_docker_event(action: str, attributes: Optional[dict]) -> Tuple[bool, str]:
+def is_critical_docker_event(
+    action: str, attributes: Optional[dict], language: str = "pt-BR"
+) -> Tuple[bool, str]:
     act = (action or "").strip().lower()
     attrs = attributes or {}
+    en = is_english(language)
     if act == "oom":
-        return True, "Container sofreu OOMKilled (falta de memória)"
+        return (
+            True,
+            "Container was OOMKilled (out of memory)"
+            if en
+            else "Container sofreu OOMKilled (falta de memória)",
+        )
     if act == "die":
         exit_code = str(attrs.get("exitCode", "")).strip()
         if exit_code and exit_code != "0":
-            return True, f"Container encerrou inesperadamente (exitCode={exit_code})"
+            return (
+                True,
+                f"Container exited unexpectedly (exitCode={exit_code})"
+                if en
+                else f"Container encerrou inesperadamente (exitCode={exit_code})",
+            )
     if act == "health_status" or act.startswith("health_status:"):
         status_val = str(attrs.get("health_status", "")).strip().lower()
         if "unhealthy" in act or "unhealthy" in status_val:
-            return True, "Healthcheck do container reportou unhealthy"
+            return (
+                True,
+                "Container healthcheck reported unhealthy"
+                if en
+                else "Healthcheck do container reportou unhealthy",
+            )
     return False, ""
 
 
@@ -205,15 +224,20 @@ class DockerWatcher:
             self._last_seen_utc = now
         self.metrics.set_host_up(self.host_name, True)
         if was_alerted:
+            en = is_english(self.config.language)
             self.alert_engine.handle_anomaly_alert(
                 app_name="DockerHost",
                 service_name=self.host_name,
                 anomaly_type="host_recovered",
-                title="🟢 HOST RECONECTADO",
+                title="🟢 HOST RECONNECTED" if en else "🟢 HOST RECONECTADO",
                 fingerprint=compute_docker_event_fingerprint(
                     "host_recovered", self.host_name.lower()
                 ),
-                summary_text=f"Conectividade com o host {self.host_name} ({self.docker_url}) restabelecida.",
+                summary_text=(
+                    f"Connectivity to host {self.host_name} ({self.docker_url}) restored."
+                    if en
+                    else f"Conectividade com o host {self.host_name} ({self.docker_url}) restabelecida."
+                ),
                 level="INFO",
                 now_mono=now_mono,
                 now_utc=now,
@@ -243,6 +267,7 @@ class DockerWatcher:
                 should_alert = True
         self.metrics.set_host_up(self.host_name, False)
         if should_alert:
+            en = is_english(self.config.language)
             self.alert_engine.handle_anomaly_alert(
                 app_name="DockerHost",
                 service_name=self.host_name,
@@ -252,8 +277,15 @@ class DockerWatcher:
                     "host_offline", self.host_name.lower()
                 ),
                 summary_text=(
-                    f"Host {self.host_name} ({self.docker_url}) inacessível há >= "
-                    f"{self.config.host_offline_minutes}m: {err_msg[:200]}"
+                    (
+                        f"Host {self.host_name} ({self.docker_url}) unreachable for >= "
+                        f"{self.config.host_offline_minutes}m: {err_msg[:200]}"
+                    )
+                    if en
+                    else (
+                        f"Host {self.host_name} ({self.docker_url}) inacessível há >= "
+                        f"{self.config.host_offline_minutes}m: {err_msg[:200]}"
+                    )
                 ),
                 level="CRITICAL",
                 now_mono=mono,
@@ -710,7 +742,9 @@ class DockerWatcher:
             else datetime.now(timezone.utc)
         )
         exit_code = str(attrs.get("exitCode", "")).strip()
-        is_crit, reason_txt = is_critical_docker_event(action_raw, attrs)
+        is_crit, reason_txt = is_critical_docker_event(
+            action_raw, attrs, language=self.config.language
+        )
 
         self.storage.record_docker_event(
             ts=ts,
@@ -738,7 +772,8 @@ class DockerWatcher:
 
         if is_crit and ts >= self.boot_ts:
             fp = compute_docker_event_fingerprint(base_action, exit_code)
-            alert_msg = f"Evento Docker: {action_raw}\n{reason_txt}"
+            ev_lbl = "Docker Event" if is_english(self.config.language) else "Evento Docker"
+            alert_msg = f"{ev_lbl}: {action_raw}\n{reason_txt}"
             self.storage.record_error(
                 fingerprint=fp,
                 app_name=app_name,

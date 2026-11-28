@@ -4,6 +4,8 @@ from typing import FrozenSet, List, Optional, Tuple
 
 from dotenv import load_dotenv
 
+from monitor.i18n import normalize_language
+
 
 def _get_str_env(name: str, default: str = "") -> str:
     raw = os.getenv(name)
@@ -92,6 +94,7 @@ def _parse_remote_hosts(raw: str) -> Tuple[Tuple[str, str], ...]:
 @dataclass
 class MonitorConfig:
     port: int = 5000
+    language: str = "pt-BR"
     host_name: str = "VPS"
     docker_socket_url: str = "unix:///var/run/docker.sock"
     remote_hosts: Tuple[Tuple[str, str], ...] = ()
@@ -166,6 +169,7 @@ class MonitorConfig:
     anomaly_http_drop_severe_consecutive: int = 10
 
     def __post_init__(self) -> None:
+        self.language = normalize_language(self.language)
         self.error_threshold = (
             max(1, int(self.known_threshold))
             if self.error_threshold is None
@@ -252,6 +256,7 @@ class MonitorConfig:
         )
         return cls(
             port=_get_int_env("PORT", 5000, minimum=1),
+            language=normalize_language(_get_str_env("MONITOR_LANGUAGE", "pt-BR")),
             host_name=_get_str_env("MONITOR_HOST_NAME", "VPS"),
             docker_socket_url=_get_str_env(
                 "DOCKER_SOCKET_URL", "unix:///var/run/docker.sock"

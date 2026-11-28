@@ -1,0 +1,41 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in CscTrackerMonitor
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for taking the time to report a bug! Please avoid posting real tokens, passwords, or private IPs.
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the bug
+      description: A clear and concise description of what went wrong.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: How can we reproduce the issue (log format, endpoint, bot command, or anomaly scenario)?
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen?
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Image tag / Python version, Docker version, and relevant config flags (e.g. MONITOR_LANGUAGE, AI_PROVIDER).
+      placeholder: "e.g. krlsedu/csctracker-monitor:latest, Docker 27.x, MONITOR_LANGUAGE=en"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs or stacktrace
+      description: Paste any relevant sanitized logs here.
+      render: text

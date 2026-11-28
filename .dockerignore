@@ -1,0 +1,11 @@
+# Ignore everything by default; allow only files strictly required at runtime
+*
+
+!app.py
+!requirements.txt
+!app_name.txt
+!version.txt
+!monitor/
+!monitor/**/*.py
+**/__pycache__/
+**/*.py[cod]
