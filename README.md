@@ -195,6 +195,7 @@ Evaluated periodically (`ANOMALY_CHECK_INTERVAL_SECONDS=60`) over `ANOMALY_WINDO
 | :--- | :--- | :--- |
 | `logmonitor.enabled` | `logmonitor.enabled=false` | Opts out a container from log/event monitoring (customizable via `MONITOR_OPT_OUT_LABEL`). |
 | `logmonitor.anomaly` | `logmonitor.anomaly=false` | Disables behavioral anomaly detection for that container while keeping log collection and error alerts active. |
+| `logmonitor.watch_http` | `logmonitor.watch_http=false` | Disables all HTTP anomaly detectors (`http_*`) for that container and restricts `silence` / `silence_severe` checks and messages to log activity only (default: `true`). |
 | `logmonitor.watch_silence` | `logmonitor.watch_silence=true` | Enables opt-in Dead-Man's Switch sudden silence detection for the container. |
 | `logmonitor.silence_minutes` | `logmonitor.silence_minutes=30` | Overrides `ANOMALY_SILENCE_MINUTES` for that specific container. |
 

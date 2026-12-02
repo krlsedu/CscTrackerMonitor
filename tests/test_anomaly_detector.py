@@ -626,6 +626,151 @@ class TestAnomalyDetector(unittest.TestCase):
             self.assertEqual(res_sev[0]["level"], "ERROR")
             self.assertEqual(mock_post.call_args.kwargs["json"]["chat_id"], "-100999")
 
+    def test_watch_http_false_suppresses_all_http_anomalies_and_keeps_log_anomalies(self):
+        # 2026-11-26 15:00Z is Thursday
+        now = datetime(2026, 11, 26, 15, 0, 0, tzinfo=timezone.utc)
+        app, svc = "WorkerApp", "worker"
+
+        # Seed weekday baseline with steady logs + HTTP traffic (enough for volume spike/latency/drop)
+        for hours_ago in (24, 48):
+            base_start = now - timedelta(hours=hours_ago)
+            for i in range(40):
+                ts = base_start + timedelta(minutes=i)
+                for _ in range(5):
+                    self.storage.record_log(ts, app, "worker-1", "INFO", service_name=svc)
+                for _ in range(20):
+                    self.storage.record_http(
+                        ts, app, HttpMetric("GET", "/internal", 200, 0.1), service_name=svc
+                    )
+
+        # Recent 5m: log_spike + error_spike + severe HTTP latency/5xx/4xx/volume spikes
+        for _ in range(400):
+            self.storage.record_log(now - timedelta(minutes=1), app, "worker-1", "INFO", service_name=svc)
+        for _ in range(20):
+            self.storage.record_log(now - timedelta(minutes=1), app, "worker-1", "ERROR", service_name=svc)
+        for _ in range(500):
+            self.storage.record_http(now - timedelta(minutes=1), app, HttpMetric("GET", "/internal", 200, 3.5), service_name=svc)
+        for _ in range(40):
+            self.storage.record_http(now - timedelta(minutes=1), app, HttpMetric("GET", "/fail", 500, 3.5), service_name=svc)
+        for _ in range(250):
+            self.storage.record_http(now - timedelta(minutes=1), app, HttpMetric("GET", "/bad", 401, 2.5), service_name=svc)
+
+        containers = [
+            {
+                "container_id": "c-worker",
+                "container_name": "worker-1",
+                "service_name": svc,
+                "app_name": app,
+                "host_name": "VPS",
+                "host_online": True,
+                "attached_at": now - timedelta(days=5),
+                "anomaly_opt_out": False,
+                "watch_http": False,
+                "watch_silence": False,
+            }
+        ]
+        cfg = MonitorConfig(
+            **{
+                **self.config.__dict__,
+                "anomaly_log_spike_consecutive": 1,
+                "anomaly_http_volume_consecutive": 1,
+                "anomaly_http_drop_baseline_floor": 50,
+                "anomaly_http_drop_consecutive": 1,
+                "anomaly_http_drop_severe_consecutive": 1,
+            }
+        )
+        engine = AlertEngine(cfg, self.storage, NullAIProvider(), metrics=self.metrics, async_dispatch=False)
+        detector = AnomalyDetector(
+            cfg,
+            self.storage,
+            engine,
+            metrics=self.metrics,
+            get_containers_info=lambda: containers,
+            boot_ts=now - timedelta(days=5),
+        )
+
+        with patch("monitor.alert_engine.requests.post") as mock_post:
+            mock_post.return_value = MagicMock(status_code=200)
+            found = detector.evaluate_once(now_utc=now, now_mono=100.0)
+            types = {a["type"] for a in found}
+            self.assertEqual(types, {"log_spike", "error_spike"})
+
+            # Next window with 0 HTTP requests -> http_volume_drop / _severe must also be suppressed
+            t_drop = now + timedelta(minutes=10)
+            found_drop = detector.evaluate_once(now_utc=t_drop, now_mono=5000.0)
+            self.assertFalse(any(a["type"].startswith("http_") for a in found_drop))
+
+    def test_watch_http_false_silence_only_checks_logs_and_omits_http_in_pt_and_en(self):
+        boot = datetime(2026, 11, 26, 12, 0, 0, tzinfo=timezone.utc)
+        now_warn = boot + timedelta(minutes=20)
+        now_sev = boot + timedelta(minutes=80)
+        app, svc, cname = "VigilanteApp", "vigilante", "vigilante-1"
+
+        # Record recent HTTP activity ONLY (no logs!) -> must still fire silence when watch_http=False
+        self.storage.record_http(
+            now_warn - timedelta(minutes=1), app, HttpMetric("GET", "/health", 200, 0.01), service_name=svc
+        )
+        self.storage.record_http(
+            now_sev - timedelta(minutes=1), app, HttpMetric("GET", "/health", 200, 0.01), service_name=svc
+        )
+
+        containers = [
+            {
+                "container_id": "c-vig",
+                "container_name": cname,
+                "service_name": svc,
+                "app_name": app,
+                "host_name": "VPS",
+                "host_online": True,
+                "attached_at": boot,
+                "anomaly_opt_out": False,
+                "watch_http": False,
+                "watch_silence": True,
+                "silence_minutes": 15,
+            }
+        ]
+
+        for lang, expected_warn, expected_sev in (
+            ("pt-BR", "sem nenhum log há >= 15m", "sem nenhum log apesar do container vigilante-1"),
+            ("en", "with no logs for >= 15m", "with no logs even though container vigilante-1"),
+        ):
+            cfg = MonitorConfig(**{**self.config.__dict__, "language": lang})
+            engine = AlertEngine(cfg, self.storage, NullAIProvider(), metrics=self.metrics, async_dispatch=False)
+            detector = AnomalyDetector(
+                cfg,
+                self.storage,
+                engine,
+                metrics=self.metrics,
+                get_containers_info=lambda: containers,
+                boot_ts=boot,
+            )
+            with patch("monitor.alert_engine.requests.post") as mock_post:
+                mock_post.return_value = MagicMock(status_code=200)
+                res_warn = detector.evaluate_once(now_utc=now_warn, now_mono=100.0)
+                self.assertEqual([a["type"] for a in res_warn], ["silence"])
+                self.assertNotIn("http", res_warn[0]["summary"].lower())
+                self.assertIn(expected_warn, res_warn[0]["summary"])
+
+                res_sev = detector.evaluate_once(now_utc=now_sev, now_mono=5000.0)
+                self.assertEqual([a["type"] for a in res_sev], ["silence_severe"])
+                self.assertNotIn("http", res_sev[0]["summary"].lower())
+                self.assertIn(expected_sev, res_sev[0]["summary"])
+
+        # Once a real log arrives, silence must no longer trigger
+        self.storage.record_log(now_warn - timedelta(minutes=1), app, cname, "INFO", service_name=svc)
+        engine_ok = AlertEngine(self.config, self.storage, NullAIProvider(), metrics=self.metrics, async_dispatch=False)
+        detector_ok = AnomalyDetector(
+            self.config,
+            self.storage,
+            engine_ok,
+            metrics=self.metrics,
+            get_containers_info=lambda: containers,
+            boot_ts=boot,
+        )
+        with patch("monitor.alert_engine.requests.post") as mock_post:
+            mock_post.return_value = MagicMock(status_code=200)
+            self.assertEqual(detector_ok.evaluate_once(now_utc=now_warn, now_mono=9000.0), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -355,6 +355,38 @@ class TestDockerWatcher(unittest.TestCase):
             timeout=15,
         )
 
+    @patch("monitor.docker_watcher.threading.Thread")
+    def test_attach_container_parses_watch_http_label(self, mock_thread_cls):
+        mock_thread_cls.return_value = MagicMock()
+        watcher = DockerWatcher(
+            config=self.config,
+            storage=self.storage,
+            metrics=self.metrics,
+            alert_engine=self.alert_engine,
+            docker_client=MagicMock(),
+            boot_ts=self.boot_ts,
+        )
+
+        cases = [
+            ("cid-default", "svc-default-1", {}, True),
+            ("cid-true", "svc-true-1", {"logmonitor.watch_http": "true"}, True),
+            ("cid-false", "svc-false-1", {"logmonitor.watch_http": "false"}, False),
+            ("cid-zero", "svc-zero-1", {"logmonitor.watch_http": "0"}, False),
+            ("cid-no", "svc-no-1", {"logmonitor.watch_http": "NO"}, False),
+            ("cid-off", "svc-off-1", {"logmonitor.watch_http": "off"}, False),
+        ]
+        for cid, cname, labels, expected in cases:
+            fake_container = MagicMock()
+            fake_container.id = cid
+            fake_container.name = f"/{cname}"
+            fake_container.labels = labels
+            fake_container.attrs = {"Name": f"/{cname}", "Config": {"Labels": labels}}
+            watcher._attach_container(fake_container, from_boot=False)
+
+        meta_by_id = {c["container_id"]: c for c in watcher.get_monitored_containers_info()}
+        for cid, _, _, expected in cases:
+            self.assertEqual(meta_by_id[cid]["watch_http"], expected, msg=f"Failed for {cid}")
+
 
 if __name__ == "__main__":
     unittest.main()

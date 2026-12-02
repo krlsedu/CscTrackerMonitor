@@ -2031,7 +2031,7 @@ class MonitorStorage:
         return results
 
     def get_active_services_in_window(
-        self, now_utc: datetime, window_minutes: int
+        self, now_utc: datetime, window_minutes: int, include_http: bool = True
     ) -> Set[Tuple[str, str]]:
         now_min = (
             now_utc.astimezone(timezone.utc)
@@ -2041,9 +2041,14 @@ class MonitorStorage:
         cutoff = (now_min - timedelta(minutes=window_minutes)).strftime(
             "%Y-%m-%dT%H:%M:00Z"
         )
+        tables = (
+            ("log_stats_buckets", "http_endpoint_stats")
+            if include_http
+            else ("log_stats_buckets",)
+        )
         active: Set[Tuple[str, str]] = set()
         with self._db_lock:
-            for table in ("log_stats_buckets", "http_endpoint_stats"):
+            for table in tables:
                 rows = self._conn.execute(
                     f"SELECT DISTINCT host_name, app_name, service_name FROM {table} WHERE bucket_ts >= ?",
                     (cutoff,),

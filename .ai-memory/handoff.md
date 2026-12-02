@@ -2,7 +2,7 @@
 project: CscTrackerMonitor
 kind: handoff
 tier: working
-updated_at: 2026-11-28
+updated_at: 2026-12-02
 ---
 
 # 🤝 Handoff Ativo — `CscTrackerMonitor`
@@ -10,6 +10,11 @@ updated_at: 2026-11-28
 > **Escopo do Projeto:** Serviço standalone em Python 3.15 que monitora logs e eventos de containers Docker via `/var/run/docker.sock:ro`, expõe métricas Prometheus (`/metrics`), mantém fotografia de erros/estatísticas e regras em SQLite WAL e opera bot interativo bilíngue (`pt-BR` / `en`) no Telegram com triagem e interpretação de comandos/perguntas via IA plugável.
 
 ## 1. Onde Paramos / Contexto Atual (`WIP`)
+- **[2026-12-02] Task #140 (`Por Publicar` — `52/52` testes OK):**
+  - Adicionada label Docker `logmonitor.watch_http` (padrão `True`; falsy em `{"false", "0", "no", "off"}`) em `monitor/docker_watcher.py`.
+  - Suprimidos todos os detectores HTTP (`#3`, `#3b`, `#3c`) para containers com `watch_http=False` em `monitor/anomaly_detector.py`, mantendo `log_spike`, `error_spike` e `crash_loop` ativos.
+  - Adicionado parâmetro `include_http: bool = True` em `MonitorStorage.get_active_services_in_window` (`monitor/storage.py`) e ajustados os textos `pt-BR` e `en` de `silence` / `silence_severe` para não mencionar HTTP quando `watch_http=False`.
+  - Documentada a label em `README.md` e `README.pt-BR.md` e adicionados 3 testes unitários offline em `tests/test_docker_watcher.py` e `tests/test_anomaly_detector.py`.
 - **[2026-11-28] Task #115 (`Concluída` — repositório `PUBLIC`, 10 páginas na GitHub Wiki publicadas e `49/49` testes OK):**
   - Criado `.dockerignore` em whitelist mínima (`app.py`, `requirements.txt`, `app_name.txt`, `version.txt`, `monitor/**/*.py`).
   - Atualizado `csctracker-py-core` para `26.48.4` em `requirements.txt` e `.venv`.
@@ -24,8 +29,8 @@ updated_at: 2026-11-28
 
 ## 3. Estado dos Arquivos / Branch / Build
 - **Repositório GitHub:** `krlsedu/CscTrackerMonitor` (público `PUBLIC`, `hasWikiEnabled=true`, branch `master`, `.agents/` mantido apenas localmente via `.gitignore`).
-- **Testes:** `python -B -m unittest discover -s tests -v` (`49/49` passando em Python 3.15 + CI GitHub Actions verde).
+- **Testes:** `python -B -m unittest discover -s tests -v` (`52/52` passando em Python 3.15).
 
 ## 4. Próximos Passos / Pendências Abertas
-- Publicar build das Tasks #133 + #115 no `CscTrackerCicd` e validar comportamento em produção.
+- Publicar build da Task #140 (`logmonitor.watch_http=false`) e validar comportamento em produção.
 - **Task #129 (`Nova`):** janela fracionada (`minutes`) no `/stats` e contagem `window_count` em `top_errors`.

@@ -182,18 +182,30 @@ class AnomalyDetector:
         default_host = (self.config.host_name or "VPS").strip()
         containers = self.get_containers_info() or []
         opt_out_keys = set()
+        http_opt_out_keys = set()
         for c in containers:
+            h_low = str(c.get("host_name") or default_host).strip().lower()
             if c.get("anomaly_opt_out"):
-                h_low = str(c.get("host_name") or default_host).strip().lower()
                 for k in (c.get("service_name"), c.get("app_name"), c.get("container_name")):
                     if k:
                         opt_out_keys.add((h_low, str(k).strip().lower()))
+            if c.get("watch_http") is False:
+                for k in (c.get("service_name"), c.get("app_name"), c.get("container_name")):
+                    if k:
+                        http_opt_out_keys.add((h_low, str(k).strip().lower()))
 
         def _is_opted_out(host_n: str, app_n: str, svc_n: str) -> bool:
             h_low = (host_n or default_host).strip().lower()
             return (
                 (h_low, app_n.strip().lower()) in opt_out_keys
                 or (h_low, svc_n.strip().lower()) in opt_out_keys
+            )
+
+        def _is_http_opted_out(host_n: str, app_n: str, svc_n: str) -> bool:
+            h_low = (host_n or default_host).strip().lower()
+            return (
+                (h_low, app_n.strip().lower()) in http_opt_out_keys
+                or (h_low, svc_n.strip().lower()) in http_opt_out_keys
             )
 
         oldest = self.storage.get_oldest_log_bucket_ts()
@@ -355,7 +367,7 @@ class AnomalyDetector:
             h_name = str(row.get("host_name") or default_host)
             app = row["app_name"]
             svc = row["service_name"]
-            if _is_opted_out(h_name, app, svc):
+            if _is_opted_out(h_name, app, svc) or _is_http_opted_out(h_name, app, svc):
                 continue
 
             reqs = row["recent_reqs"]
@@ -599,7 +611,7 @@ class AnomalyDetector:
                 h_name = str(er.get("host_name") or default_host)
                 app = er["app_name"]
                 svc = er["service_name"]
-                if _is_opted_out(h_name, app, svc):
+                if _is_opted_out(h_name, app, svc) or _is_http_opted_out(h_name, app, svc):
                     continue
                 if er["hist_reqs"] < ep_min_reqs:
                     continue
@@ -671,7 +683,11 @@ class AnomalyDetector:
         if warmed_up:
             eligible_containers: Dict[Tuple[str, str], str] = {}
             for c in containers:
-                if c.get("anomaly_opt_out") or c.get("host_online") is False:
+                if (
+                    c.get("anomaly_opt_out")
+                    or c.get("watch_http") is False
+                    or c.get("host_online") is False
+                ):
                     continue
                 attached_at = c.get("attached_at") or self.boot_ts
                 if attached_at.tzinfo is None:
@@ -705,7 +721,7 @@ class AnomalyDetector:
                         h_name = str(dr.get("host_name") or default_host)
                         app = dr["app_name"]
                         svc = dr["service_name"]
-                        if _is_opted_out(h_name, app, svc):
+                        if _is_opted_out(h_name, app, svc) or _is_http_opted_out(h_name, app, svc):
                             continue
                         h_low = h_name.strip().lower()
                         cname = (
@@ -871,8 +887,9 @@ class AnomalyDetector:
             if (now - ref_start) < timedelta(minutes=silence_min):
                 continue
 
+            watch_http = c.get("watch_http", True) is not False
             active_svcs = self.storage.get_active_services_in_window(
-                now_utc=now, window_minutes=silence_min
+                now_utc=now, window_minutes=silence_min, include_http=watch_http
             )
             if (
                 (h_low, svc.lower()) not in active_svcs
@@ -886,7 +903,9 @@ class AnomalyDetector:
                 is_severe_silence = False
                 if (now - ref_start) >= timedelta(minutes=severe_silence_min):
                     severe_active = self.storage.get_active_services_in_window(
-                        now_utc=now, window_minutes=severe_silence_min
+                        now_utc=now,
+                        window_minutes=severe_silence_min,
+                        include_http=watch_http,
                     )
                     if (
                         (h_low, svc.lower()) not in severe_active
@@ -896,13 +915,22 @@ class AnomalyDetector:
                         is_severe_silence = True
 
                 if is_severe_silence:
-                    summary = (
-                        f"Prolonged silence (>= {severe_silence_min}m / 5x) with no logs or HTTP traffic "
-                        f"even though container {cname} is running"
-                        if en
-                        else f"Silêncio prolongado (>= {severe_silence_min}m / 5x) sem nenhum log ou HTTP "
-                        f"apesar do container {cname} estar em execução"
-                    )
+                    if watch_http:
+                        summary = (
+                            f"Prolonged silence (>= {severe_silence_min}m / 5x) with no logs or HTTP traffic "
+                            f"even though container {cname} is running"
+                            if en
+                            else f"Silêncio prolongado (>= {severe_silence_min}m / 5x) sem nenhum log ou HTTP "
+                            f"apesar do container {cname} estar em execução"
+                        )
+                    else:
+                        summary = (
+                            f"Prolonged silence (>= {severe_silence_min}m / 5x) with no logs "
+                            f"even though container {cname} is running"
+                            if en
+                            else f"Silêncio prolongado (>= {severe_silence_min}m / 5x) sem nenhum log "
+                            f"apesar do container {cname} estar em execução"
+                        )
                     rec = self._emit_anomaly(
                         app_name=app,
                         service_name=svc,
@@ -916,13 +944,22 @@ class AnomalyDetector:
                         host_name=h_name,
                     )
                 else:
-                    summary = (
-                        f"Opt-in service with no logs or HTTP requests for >= {silence_min}m "
-                        f"even though container {cname} is running"
-                        if en
-                        else f"Serviço opt-in sem nenhum log ou requisição HTTP há >= {silence_min}m "
-                        f"apesar do container {cname} estar em execução"
-                    )
+                    if watch_http:
+                        summary = (
+                            f"Opt-in service with no logs or HTTP requests for >= {silence_min}m "
+                            f"even though container {cname} is running"
+                            if en
+                            else f"Serviço opt-in sem nenhum log ou requisição HTTP há >= {silence_min}m "
+                            f"apesar do container {cname} estar em execução"
+                        )
+                    else:
+                        summary = (
+                            f"Opt-in service with no logs for >= {silence_min}m "
+                            f"even though container {cname} is running"
+                            if en
+                            else f"Serviço opt-in sem nenhum log há >= {silence_min}m "
+                            f"apesar do container {cname} estar em execução"
+                        )
                     rec = self._emit_anomaly(
                         app_name=app,
                         service_name=svc,

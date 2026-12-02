@@ -409,6 +409,8 @@ class DockerWatcher:
         default_app = resolve_container_service_name(cname, labels)
         anom_val = str(labels.get("logmonitor.anomaly", "")).strip().lower()
         anomaly_opt_out = anom_val in {"false", "0", "no", "off"}
+        watch_http_val = str(labels.get("logmonitor.watch_http", "")).strip().lower()
+        watch_http = watch_http_val not in {"false", "0", "no", "off"}
         silence_val = str(labels.get("logmonitor.watch_silence", "")).strip().lower()
         watch_silence = silence_val in {"true", "1", "yes", "on"}
         silence_minutes = None
@@ -441,6 +443,7 @@ class DockerWatcher:
                 "app_name": default_app,
                 "attached_at": datetime.now(timezone.utc),
                 "anomaly_opt_out": anomaly_opt_out,
+                "watch_http": watch_http,
                 "watch_silence": watch_silence,
                 "silence_minutes": silence_minutes,
             }
