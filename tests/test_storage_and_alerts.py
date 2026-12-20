@@ -589,6 +589,60 @@ class TestStorageMetricsAndAlerts(unittest.TestCase):
             self.assertFalse(sent)
             mock_post.assert_not_called()
 
+    def test_error_fingerprint_buckets_window_count_ordering_and_retention(self):
+        now = datetime(2026, 12, 20, 18, 30, 0, tzinfo=timezone.utc)
+        old_2h = now - timedelta(hours=2)
+        old_3h = now - timedelta(hours=3)
+        recent_5m = now - timedelta(minutes=5)
+
+        for _ in range(10):
+            self.storage.record_error(
+                "fp:heavy01", "OrderApp", "ERROR", old_2h, "Historical DB lock", service_name="orders"
+            )
+        self.storage.record_error(
+            "fp:heavy01", "OrderApp", "ERROR", recent_5m, "Historical DB lock", service_name="orders"
+        )
+        for _ in range(4):
+            self.storage.record_error(
+                "fp:burst02", "OrderApp", "ERROR", recent_5m, "Recent timeout", service_name="orders"
+            )
+        for _ in range(25):
+            self.storage.record_error(
+                "fp:onlyold03", "OrderApp", "ERROR", old_3h, "Old outage", service_name="orders"
+            )
+
+        # In a 30m window, fp:onlyold03 is excluded and fp:burst02 (window_count=4) ranks above fp:heavy01 (window_count=1, count=11)
+        win_30 = self.storage.get_top_errors(minutes=30, now_utc=now)
+        self.assertEqual([e["fingerprint"] for e in win_30], ["fp:burst02", "fp:heavy01"])
+        self.assertEqual(win_30[0]["window_count"], 4)
+        self.assertEqual(win_30[0]["count"], 4)
+        self.assertEqual(win_30[1]["window_count"], 1)
+        self.assertEqual(win_30[1]["count"], 11)
+
+        # Fractional hours (0.5h == 30m) produces identical windowed counts
+        win_half_h = self.storage.get_top_errors(hours=0.5, now_utc=now)
+        self.assertEqual([e["fingerprint"] for e in win_half_h], ["fp:burst02", "fp:heavy01"])
+        self.assertEqual(win_half_h[1]["window_count"], 1)
+
+        # In a 24h window, all 3 appear with full window counts
+        win_24h = self.storage.get_top_errors(hours=24, now_utc=now)
+        self.assertEqual([e["fingerprint"] for e in win_24h], ["fp:onlyold03", "fp:heavy01", "fp:burst02"])
+        self.assertEqual(win_24h[0]["window_count"], 25)
+        self.assertEqual(win_24h[1]["window_count"], 11)
+
+        # Retention pruning removes old buckets from error_fingerprint_buckets
+        very_old = now - timedelta(days=45)
+        self.storage.record_error(
+            "fp:ancient04", "OrderApp", "ERROR", very_old, "Ancient err", service_name="orders"
+        )
+        self.storage.flush()
+        self.storage.prune_old_data(now_utc=now)
+        with self.storage._db_lock:
+            row = self.storage._conn.execute(
+                "SELECT COUNT(*) AS c FROM error_fingerprint_buckets WHERE fingerprint = 'fp:ancient04'"
+            ).fetchone()
+            self.assertEqual(row["c"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

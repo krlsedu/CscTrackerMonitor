@@ -3,7 +3,7 @@ import math
 import os
 import sqlite3
 import threading
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple, Union
 
 from monitor.parser import HttpMetric
 
@@ -84,6 +84,7 @@ class MonitorStorage:
         self._log_buckets: Dict[Tuple[str, str, str, str, str, str], int] = {}
         self._http_buckets: Dict[Tuple[str, str, str, str, str, str, str, int], List[float]] = {}
         self._error_updates: Dict[Tuple[str, str, str, str], dict] = {}
+        self._error_buckets: Dict[Tuple[str, str, str, str, str], int] = {}
         self._docker_events: List[Tuple[str, str, str, str, str, str, str, str]] = []
 
     def _resolve_host(self, host_name: str = "") -> str:
@@ -411,6 +412,16 @@ class MonitorStorage:
                     PRIMARY KEY(fingerprint, host_name, app_name, service_name)
                 );
 
+                CREATE TABLE IF NOT EXISTS error_fingerprint_buckets (
+                    bucket_ts TEXT NOT NULL,
+                    host_name TEXT NOT NULL DEFAULT '',
+                    app_name TEXT NOT NULL,
+                    service_name TEXT NOT NULL DEFAULT '',
+                    fingerprint TEXT NOT NULL,
+                    count INTEGER NOT NULL,
+                    PRIMARY KEY(bucket_ts, host_name, app_name, service_name, fingerprint)
+                );
+
                 CREATE TABLE IF NOT EXISTS log_stats_buckets (
                     bucket_ts TEXT NOT NULL,
                     host_name TEXT NOT NULL DEFAULT '',
@@ -459,6 +470,7 @@ class MonitorStorage:
                 CREATE INDEX IF NOT EXISTS idx_http_stats_ts ON http_endpoint_stats(bucket_ts);
                 CREATE INDEX IF NOT EXISTS idx_docker_events_ts ON docker_events(ts);
                 CREATE INDEX IF NOT EXISTS idx_error_fp_last_seen ON error_fingerprints(last_seen);
+                CREATE INDEX IF NOT EXISTS idx_error_fp_buckets_ts ON error_fingerprint_buckets(bucket_ts);
                 """
             )
             self._conn.commit()
@@ -553,6 +565,7 @@ class MonitorStorage:
             ts.astimezone(timezone.utc) if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
         ).strftime("%Y-%m-%dT%H:%M:%SZ")
         key = (fp, h, app_name, svc)
+        bucket_key = (_minute_bucket(ts), h, app_name, svc, fp)
         with self._buf_lock:
             existing = self._error_updates.get(key)
             if existing is None:
@@ -574,6 +587,7 @@ class MonitorStorage:
                 existing["count"] += 1
                 if ai_summary:
                     existing["ai_summary"] = ai_summary
+            self._error_buckets[bucket_key] = self._error_buckets.get(bucket_key, 0) + 1
 
     def update_error_ai_summary(
         self,
@@ -657,6 +671,7 @@ class MonitorStorage:
                 or self._log_buckets
                 or self._http_buckets
                 or self._error_updates
+                or self._error_buckets
                 or self._docker_events
             ):
                 return
@@ -664,11 +679,13 @@ class MonitorStorage:
             log_buckets = self._log_buckets
             http_buckets = self._http_buckets
             error_updates = self._error_updates
+            error_buckets = self._error_buckets
             docker_events = self._docker_events
             self._checkpoints = {}
             self._log_buckets = {}
             self._http_buckets = {}
             self._error_updates = {}
+            self._error_buckets = {}
             self._docker_events = []
 
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -756,6 +773,21 @@ class MonitorStorage:
                         ],
                     )
 
+                if error_buckets:
+                    self._conn.executemany(
+                        """
+                        INSERT INTO error_fingerprint_buckets
+                            (bucket_ts, host_name, app_name, service_name, fingerprint, count)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(bucket_ts, host_name, app_name, service_name, fingerprint) DO UPDATE SET
+                            count = error_fingerprint_buckets.count + excluded.count
+                        """,
+                        [
+                            (b_ts, h, app, svc, fp, cnt)
+                            for (b_ts, h, app, svc, fp), cnt in error_buckets.items()
+                        ],
+                    )
+
                 if docker_events:
                     self._conn.executemany(
                         """
@@ -791,6 +823,7 @@ class MonitorStorage:
                 for table, col in (
                     ("log_stats_buckets", "bucket_ts"),
                     ("http_endpoint_stats", "bucket_ts"),
+                    ("error_fingerprint_buckets", "bucket_ts"),
                     ("docker_events", "ts"),
                     ("error_fingerprints", "last_seen"),
                 ):
@@ -1027,26 +1060,62 @@ class MonitorStorage:
     # Queries for Telegram Commands, /stats & Natural Language
     # ------------------------------------------------------------------
     @staticmethod
+    def _resolve_window_minutes(
+        hours: Optional[float] = 24,
+        minutes: Optional[int] = None,
+    ) -> int:
+        if minutes is not None:
+            return max(1, min(43200, int(minutes)))
+        if hours is None:
+            return 24 * 60
+        return max(1, min(43200, int(round(float(hours) * 60.0))))
+
+    @staticmethod
+    def _format_effective_hours(window_minutes: int) -> Union[int, float]:
+        if window_minutes % 60 == 0:
+            return window_minutes // 60
+        return round(window_minutes / 60.0, 4)
+
+    @staticmethod
+    def _resolve_window_cutoffs(
+        hours: Optional[float] = 24,
+        minutes: Optional[int] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> Tuple[int, str, str]:
+        win_min = MonitorStorage._resolve_window_minutes(hours=hours, minutes=minutes)
+        now = now_utc or datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        else:
+            now = now.astimezone(timezone.utc)
+        cutoff_dt = now - timedelta(minutes=win_min)
+        cutoff_iso = cutoff_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        bucket_cutoff = _minute_bucket(cutoff_dt)
+        return win_min, cutoff_iso, bucket_cutoff
+
+    @staticmethod
     def _build_filter_clauses(
         app_name: Optional[str],
         service_name: Optional[str],
         match_any: Optional[str],
         host_name: Optional[str] = None,
+        table_alias: str = "",
     ) -> Tuple[str, list]:
+        prefix = f"{table_alias}." if table_alias else ""
         clauses = []
         params: list = []
         if host_name:
-            clauses.append("LOWER(host_name) = LOWER(?)")
+            clauses.append(f"LOWER({prefix}host_name) = LOWER(?)")
             params.append(host_name.strip())
         if app_name:
-            clauses.append("LOWER(app_name) = LOWER(?)")
+            clauses.append(f"LOWER({prefix}app_name) = LOWER(?)")
             params.append(app_name.strip())
         if service_name:
-            clauses.append("LOWER(service_name) = LOWER(?)")
+            clauses.append(f"LOWER({prefix}service_name) = LOWER(?)")
             params.append(service_name.strip())
         if match_any:
             clauses.append(
-                "(LOWER(app_name) = LOWER(?) OR LOWER(service_name) = LOWER(?) OR LOWER(host_name) = LOWER(?))"
+                f"(LOWER({prefix}app_name) = LOWER(?) OR LOWER({prefix}service_name) = LOWER(?) OR LOWER({prefix}host_name) = LOWER(?))"
             )
             cleaned = match_any.strip()
             params.extend([cleaned, cleaned, cleaned])
@@ -1055,12 +1124,14 @@ class MonitorStorage:
 
     def get_status_summary(
         self,
-        hours: int = 24,
+        hours: float = 24,
         host_name: Optional[str] = None,
+        minutes: Optional[int] = None,
+        now_utc: Optional[datetime] = None,
     ) -> dict:
         self.flush()
-        cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime(
-            "%Y-%m-%dT%H:%M:%SZ"
+        win_min, cutoff_iso, bucket_cutoff = self._resolve_window_cutoffs(
+            hours=hours, minutes=minutes, now_utc=now_utc
         )
         where_sql, filter_params = self._build_filter_clauses(
             None, None, None, host_name=host_name
@@ -1073,7 +1144,7 @@ class MonitorStorage:
                 WHERE bucket_ts >= ? {where_sql}
                 GROUP BY level
                 """,
-                [cutoff, *filter_params],
+                [bucket_cutoff, *filter_params],
             ).fetchall()
             levels = {r["level"]: int(r["total"]) for r in log_rows}
 
@@ -1088,7 +1159,7 @@ class MonitorStorage:
                 ORDER BY errors DESC, total DESC
                 LIMIT 15
                 """,
-                [cutoff, *filter_params],
+                [bucket_cutoff, *filter_params],
             ).fetchall()
 
             ev_rows = self._conn.execute(
@@ -1099,15 +1170,16 @@ class MonitorStorage:
                 GROUP BY event_type
                 ORDER BY total DESC
                 """,
-                [cutoff, *filter_params],
+                [cutoff_iso, *filter_params],
             ).fetchall()
 
             http_summary = self._query_http_status_summary_locked(
-                cutoff, where_sql, filter_params
+                bucket_cutoff, where_sql, filter_params
             )
 
             return {
-                "hours": hours,
+                "hours": self._format_effective_hours(win_min),
+                "window_minutes": win_min,
                 "levels": levels,
                 "top_apps": [dict(r) for r in app_rows],
                 "docker_events": [dict(r) for r in ev_rows],
@@ -1151,36 +1223,40 @@ class MonitorStorage:
 
     def get_http_status_summary(
         self,
-        hours: int = 24,
+        hours: float = 24,
         app_name: Optional[str] = None,
         service_name: Optional[str] = None,
         match_any: Optional[str] = None,
         host_name: Optional[str] = None,
+        minutes: Optional[int] = None,
+        now_utc: Optional[datetime] = None,
     ) -> dict:
         self.flush()
-        cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime(
-            "%Y-%m-%dT%H:%M:%SZ"
+        _, _, bucket_cutoff = self._resolve_window_cutoffs(
+            hours=hours, minutes=minutes, now_utc=now_utc
         )
         where_sql, filter_params = self._build_filter_clauses(
             app_name, service_name, match_any, host_name=host_name
         )
         with self._db_lock:
             return self._query_http_status_summary_locked(
-                cutoff, where_sql, filter_params
+                bucket_cutoff, where_sql, filter_params
             )
 
     def get_http_error_endpoints(
         self,
-        hours: int = 24,
+        hours: float = 24,
         app_name: Optional[str] = None,
         service_name: Optional[str] = None,
         match_any: Optional[str] = None,
         host_name: Optional[str] = None,
         limit: int = 10,
+        minutes: Optional[int] = None,
+        now_utc: Optional[datetime] = None,
     ) -> List[dict]:
         self.flush()
-        cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime(
-            "%Y-%m-%dT%H:%M:%SZ"
+        _, _, bucket_cutoff = self._resolve_window_cutoffs(
+            hours=hours, minutes=minutes, now_utc=now_utc
         )
         where_sql, filter_params = self._build_filter_clauses(
             app_name, service_name, match_any, host_name=host_name
@@ -1201,7 +1277,7 @@ class MonitorStorage:
                 ORDER BY err_5xx DESC, err_4xx DESC, total_requests DESC
                 LIMIT ?
                 """,
-                [cutoff, *filter_params, limit],
+                [bucket_cutoff, *filter_params, limit],
             ).fetchall()
 
             results = []
@@ -1218,7 +1294,7 @@ class MonitorStorage:
                     ORDER BY total DESC, status_code ASC
                     """,
                     (
-                        cutoff,
+                        bucket_cutoff,
                         item["host_name"],
                         item["app_name"],
                         item["service_name"],
@@ -1235,13 +1311,15 @@ class MonitorStorage:
 
     def get_http_errors_by_service(
         self,
-        hours: int = 24,
+        hours: float = 24,
         limit: int = 12,
         host_name: Optional[str] = None,
+        minutes: Optional[int] = None,
+        now_utc: Optional[datetime] = None,
     ) -> List[dict]:
         self.flush()
-        cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime(
-            "%Y-%m-%dT%H:%M:%SZ"
+        _, _, bucket_cutoff = self._resolve_window_cutoffs(
+            hours=hours, minutes=minutes, now_utc=now_utc
         )
         where_sql, filter_params = self._build_filter_clauses(
             None, None, None, host_name=host_name
@@ -1256,7 +1334,7 @@ class MonitorStorage:
                 GROUP BY host_name, app_name, service_name, status_class, status_code
                 ORDER BY total DESC
                 """,
-                [cutoff, *filter_params],
+                [bucket_cutoff, *filter_params],
             ).fetchall()
 
         grouped: Dict[Tuple[str, str, str], dict] = {}
@@ -1289,44 +1367,65 @@ class MonitorStorage:
 
     def get_top_errors(
         self,
-        hours: int = 24,
+        hours: float = 24,
         app_name: Optional[str] = None,
         service_name: Optional[str] = None,
         match_any: Optional[str] = None,
         host_name: Optional[str] = None,
         limit: int = 10,
+        minutes: Optional[int] = None,
+        now_utc: Optional[datetime] = None,
     ) -> List[dict]:
         self.flush()
-        cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime(
-            "%Y-%m-%dT%H:%M:%SZ"
+        _, cutoff_iso, bucket_cutoff = self._resolve_window_cutoffs(
+            hours=hours, minutes=minutes, now_utc=now_utc
         )
-        where_sql, filter_params = self._build_filter_clauses(
+        b_where_sql, b_filter_params = self._build_filter_clauses(
             app_name, service_name, match_any, host_name=host_name
+        )
+        ef_where_sql, ef_filter_params = self._build_filter_clauses(
+            app_name, service_name, match_any, host_name=host_name, table_alias="ef"
         )
         with self._db_lock:
             rows = self._conn.execute(
                 f"""
-                SELECT * FROM error_fingerprints
-                WHERE last_seen >= ? {where_sql}
-                ORDER BY count DESC, last_seen DESC
+                SELECT ef.*,
+                       COALESCE(wb.window_count, 0) AS window_count
+                FROM error_fingerprints ef
+                LEFT JOIN (
+                    SELECT fingerprint, host_name, app_name, service_name,
+                           SUM(count) AS window_count
+                    FROM error_fingerprint_buckets
+                    WHERE bucket_ts >= ? {b_where_sql}
+                    GROUP BY fingerprint, host_name, app_name, service_name
+                ) wb
+                  ON wb.fingerprint = ef.fingerprint
+                 AND wb.host_name = ef.host_name
+                 AND wb.app_name = ef.app_name
+                 AND wb.service_name = ef.service_name
+                WHERE ef.last_seen >= ? {ef_where_sql}
+                ORDER BY CASE WHEN wb.window_count IS NOT NULL THEN wb.window_count ELSE ef.count END DESC,
+                         ef.last_seen DESC
                 LIMIT ?
                 """,
-                [cutoff, *filter_params, limit],
+                [bucket_cutoff, *b_filter_params, cutoff_iso, *ef_filter_params, limit],
             ).fetchall()
             return [dict(r) for r in rows]
 
     def get_slowest_endpoints(
         self,
-        hours: int = 24,
+        hours: float = 24,
         app_name: Optional[str] = None,
         service_name: Optional[str] = None,
         match_any: Optional[str] = None,
         host_name: Optional[str] = None,
         limit: int = 10,
+        minutes: Optional[int] = None,
+        now_utc: Optional[datetime] = None,
     ) -> List[dict]:
         self.flush()
-        cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime(
-            "%Y-%m-%dT%H:%M:%SZ"
+        _, _, bucket_cutoff = self._resolve_window_cutoffs(
+            hours=hours, minutes=minutes, now_utc=now_utc
         )
         where_sql, filter_params = self._build_filter_clauses(
             app_name, service_name, match_any, host_name=host_name
@@ -1346,7 +1445,7 @@ class MonitorStorage:
                 ORDER BY avg_seconds DESC, max_seconds DESC
                 LIMIT ?
                 """,
-                [cutoff, *filter_params, limit],
+                [bucket_cutoff, *filter_params, limit],
             ).fetchall()
             return [dict(r) for r in rows]
 

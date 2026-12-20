@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 import gzip
 import logging
+import math
 import threading
 import time
-from typing import Optional
+from typing import Optional, Tuple, Union
 
 from csctracker_py_core.starter import Starter
 from flask import jsonify, request
@@ -59,6 +60,11 @@ _runtime = {
 }
 
 
+_MIN_STATS_MINUTES = 1
+_MAX_STATS_MINUTES = 720 * 60
+_DEFAULT_STATS_MINUTES = 24 * 60
+
+
 def _bounded_int_arg(name: str, default: int, minimum: int, maximum: int) -> int:
     raw = request.args.get(name)
     if raw is None or not str(raw).strip():
@@ -68,6 +74,38 @@ def _bounded_int_arg(name: str, default: int, minimum: int, maximum: int) -> int
     except ValueError:
         return default
     return max(minimum, min(maximum, value))
+
+
+def _resolve_stats_window() -> Tuple[Union[int, float], int]:
+    raw_minutes = request.args.get("minutes")
+    if raw_minutes is not None and str(raw_minutes).strip():
+        try:
+            minutes_val = int(str(raw_minutes).strip())
+            win_min = max(_MIN_STATS_MINUTES, min(_MAX_STATS_MINUTES, minutes_val))
+            eff_hours: Union[int, float] = (
+                win_min // 60 if win_min % 60 == 0 else round(win_min / 60.0, 4)
+            )
+            return eff_hours, win_min
+        except ValueError:
+            pass
+
+    raw_hours = request.args.get("hours")
+    if raw_hours is not None and str(raw_hours).strip():
+        try:
+            hours_val = float(str(raw_hours).strip())
+            if math.isfinite(hours_val):
+                win_min = max(
+                    _MIN_STATS_MINUTES,
+                    min(_MAX_STATS_MINUTES, int(round(hours_val * 60.0))),
+                )
+                eff_hours = (
+                    win_min // 60 if win_min % 60 == 0 else round(win_min / 60.0, 4)
+                )
+                return eff_hours, win_min
+        except ValueError:
+            pass
+
+    return 24, _DEFAULT_STATS_MINUTES
 
 
 @app.route("/health", methods=["GET"])
@@ -82,7 +120,7 @@ def health_check():
 
 @app.route("/stats", methods=["GET"])
 def get_stats():
-    hours = _bounded_int_arg("hours", default=24, minimum=1, maximum=720)
+    hours, window_minutes = _resolve_stats_window()
     limit = _bounded_int_arg("limit", default=10, minimum=1, maximum=100)
     raw_app = request.args.get("app")
     app_filter = raw_app.strip() if isinstance(raw_app, str) and raw_app.strip() else None
@@ -111,12 +149,14 @@ def get_stats():
                     "status": "UP",
                     "monitored_containers": count,
                     "hours": hours,
+                    "window_minutes": window_minutes,
                     "host_filter": host_filter,
                     "app_filter": app_filter,
                     "service_filter": service_filter,
                     "hosts": hosts_status,
                     "summary": {
                         "hours": hours,
+                        "window_minutes": window_minutes,
                         "levels": {},
                         "top_apps": [],
                         "docker_events": [],
@@ -157,33 +197,36 @@ def get_stats():
                 "status": "UP",
                 "monitored_containers": count,
                 "hours": hours,
+                "window_minutes": window_minutes,
                 "host_filter": host_filter,
                 "app_filter": app_filter,
                 "service_filter": service_filter,
                 "hosts": hosts_status,
-                "summary": storage.get_status_summary(hours=hours, host_name=host_filter),
+                "summary": storage.get_status_summary(
+                    minutes=window_minutes, host_name=host_filter
+                ),
                 "top_errors": storage.get_top_errors(
-                    hours=hours,
+                    minutes=window_minutes,
                     app_name=app_filter,
                     service_name=service_filter,
                     host_name=host_filter,
                     limit=limit,
                 ),
                 "slowest_endpoints": storage.get_slowest_endpoints(
-                    hours=hours,
+                    minutes=window_minutes,
                     app_name=app_filter,
                     service_name=service_filter,
                     host_name=host_filter,
                     limit=limit,
                 ),
                 "http_status_summary": storage.get_http_status_summary(
-                    hours=hours,
+                    minutes=window_minutes,
                     app_name=app_filter,
                     service_name=service_filter,
                     host_name=host_filter,
                 ),
                 "http_error_endpoints": storage.get_http_error_endpoints(
-                    hours=hours,
+                    minutes=window_minutes,
                     app_name=app_filter,
                     service_name=service_filter,
                     host_name=host_filter,

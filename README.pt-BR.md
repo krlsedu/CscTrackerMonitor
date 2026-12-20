@@ -104,11 +104,14 @@ Servidos via Waitress WSGI (`Starter` do `csctracker-py-core`) na porta `PORT` (
 
 | Parâmetro | Tipo / Limite | Padrão | Descrição |
 | :--- | :--- | :--- | :--- |
-| `hours` | `int` (`1..720`) | `24` | Janela retroativa em horas. |
+| `minutes` | `int` (`1..43200`) | `None` | Janela retroativa em minutos (tem precedência sobre `hours` quando informado). |
+| `hours` | `float` (`>0..720`) | `24` | Janela retroativa em horas (aceita valores fracionados, ex.: `0.5` = 30 min). |
 | `limit` | `int` (`1..100`) | `10` | Máximo de itens em `top_errors`, `slowest_endpoints` e `http_error_endpoints`. |
 | `host` | `str` | `None` | Filtro *case-insensitive* por host (aplica em `summary`, listas de erros/HTTP e `recent_anomalies`). |
 | `app` | `str` | `None` | Filtro *case-insensitive* por `app_name` (aplica em `top_errors`, `slowest_endpoints`, `http_status_summary`, `http_error_endpoints`). |
 | `service` | `str` | `None` | Filtro *case-insensitive* por serviço Docker (essencial quando múltiplos serviços compartilham `app_name`). |
+
+> O payload inclui a janela efetiva em `window_minutes` (e `hours`), e cada item de `top_errors` expõe `window_count` (ocorrências dentro da janela solicitada) além de `count` (total histórico desde `first_seen`).
 
 ---
 
@@ -216,6 +219,7 @@ Avaliada periodicamente (`ANOMALY_CHECK_INTERVAL_SECONDS=60`) sobre janelas de `
 | `MONITOR_REMOTE_HOSTS` | `""` | Hosts remotos separados por vírgula (`tcp://ip:7007\|Nome` ou `Nome=tcp://ip:7007`). Alias: `MONITOR_DOCKER_HOSTS`. |
 | `MONITOR_REMOTE_DOCKER_TIMEOUT` | `15` | Timeout em segundos para hosts Docker remotos (mín. `3`). |
 | `MONITOR_HOST_OFFLINE_MINUTES` | `3` | Minutos offline para disparar alerta `host_offline` (mín. `1`). |
+| `MONITOR_RECONCILE_INTERVAL_SECONDS` | `60` | Intervalo (s) de ping e reconciliação periódica dos watchers de containers por host (mín. `10`). |
 | `MONITOR_OPT_OUT_LABEL` | `logmonitor.enabled` | Label opt-out (`<label>=false`). |
 | `MONITOR_EXCLUDE_CONTAINERS` | `""` | Padrões `fnmatch` (CSV) de containers/serviços ignorados. |
 | `MONITOR_DB_PATH` | `/app/data/monitor.db` | Caminho do banco SQLite WAL. |

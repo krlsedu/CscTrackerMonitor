@@ -104,11 +104,14 @@ Served via Waitress WSGI (`csctracker-py-core` `Starter`) on `PORT` (default `50
 
 | Parameter | Type / Range | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `hours` | `int` (`1..720`) | `24` | Lookback window in hours. |
+| `minutes` | `int` (`1..43200`) | `None` | Lookback window in minutes (takes precedence over `hours` when provided). |
+| `hours` | `float` (`>0..720`) | `24` | Lookback window in hours (accepts fractional values, e.g. `0.5` = 30 min). |
 | `limit` | `int` (`1..100`) | `10` | Max items in `top_errors`, `slowest_endpoints`, and `http_error_endpoints`. |
 | `host` | `str` | `None` | Case-insensitive host filter (applies to `summary`, error/HTTP lists, and `recent_anomalies`). |
 | `app` | `str` | `None` | Case-insensitive `app_name` filter (applies to `top_errors`, `slowest_endpoints`, `http_status_summary`, `http_error_endpoints`). |
 | `service` | `str` | `None` | Case-insensitive Docker service filter (useful when multiple services share an `app_name`). |
+
+> The response includes the effective `window_minutes` (and `hours`), and each item in `top_errors` exposes both `window_count` (occurrences within the requested window) and `count` (historical total since `first_seen`).
 
 ---
 
@@ -216,6 +219,7 @@ Evaluated periodically (`ANOMALY_CHECK_INTERVAL_SECONDS=60`) over `ANOMALY_WINDO
 | `MONITOR_REMOTE_HOSTS` | `""` | Comma-separated remote Docker hosts (`tcp://ip:7007\|Name` or `Name=tcp://ip:7007`). Alias: `MONITOR_DOCKER_HOSTS`. |
 | `MONITOR_REMOTE_DOCKER_TIMEOUT` | `15` | Timeout in seconds for remote Docker host connections (min `3`). |
 | `MONITOR_HOST_OFFLINE_MINUTES` | `3` | Unreachable duration (min) before firing `host_offline` (min `1`). |
+| `MONITOR_RECONCILE_INTERVAL_SECONDS` | `60` | Periodic host ping and container watcher reconciliation interval in seconds (min `10`). |
 | `MONITOR_OPT_OUT_LABEL` | `logmonitor.enabled` | Container label key used to disable monitoring (`=false`). |
 | `MONITOR_EXCLUDE_CONTAINERS` | `""` | Comma-separated `fnmatch` patterns of container/service names to exclude. |
 | `MONITOR_DB_PATH` | `/app/data/monitor.db` | SQLite WAL database file path. |

@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import gzip
 import os
 import tempfile
@@ -165,6 +165,100 @@ class TestAppStarter(unittest.TestCase):
                         payload["http_error_endpoints"][0]["path"], "/public/bad"
                     )
                     self.assertEqual(payload["active_rules"], [])
+                finally:
+                    app_module.starter.get_graceful_shutdown().wait_for_drain(
+                        timeout=2, exit_process=False
+                    )
+
+    def test_stats_endpoint_supports_minutes_and_fractional_hours_and_window_count(self):
+        client = app_module.app.test_client()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = MonitorConfig(db_path=os.path.join(tmpdir, "monitor.db"))
+            fake_docker = MagicMock()
+            fake_docker.containers.list.return_value = []
+            fake_docker.events.return_value = iter([])
+
+            with patch.object(app_module.TelegramBot, "start"):
+                runtime = app_module.start_background_services(
+                    config=cfg, docker_client=fake_docker
+                )
+                try:
+                    storage = runtime["storage"]
+                    now = datetime.now(timezone.utc)
+                    old_90m = now - timedelta(minutes=90)
+                    recent_5m = now - timedelta(minutes=5)
+
+                    # Old traffic & errors (90m ago)
+                    storage.record_http(
+                        old_90m, "RepoApp", HttpMetric("GET", "/old-fail", 500, 0.9), service_name="repo"
+                    )
+                    for _ in range(5):
+                        storage.record_error(
+                            "fp:win_old", "RepoApp", "ERROR", old_90m, "Old DB error", service_name="repo"
+                        )
+
+                    # Recent traffic & errors (5m ago)
+                    storage.record_http(
+                        recent_5m, "RepoApp", HttpMetric("GET", "/ok", 200, 0.05), service_name="repo"
+                    )
+                    for _ in range(2):
+                        storage.record_error(
+                            "fp:win_old", "RepoApp", "ERROR", recent_5m, "Old DB error", service_name="repo"
+                        )
+                    for _ in range(3):
+                        storage.record_error(
+                            "fp:win_new", "RepoApp", "ERROR", recent_5m, "Fresh error", service_name="repo"
+                        )
+
+                    # Query via minutes=20 -> only recent 5m traffic & windowed error counts
+                    r_min = client.get("/stats?minutes=20&service=repo")
+                    self.assertEqual(r_min.status_code, 200)
+                    p_min = r_min.get_json()
+                    self.assertEqual(p_min["window_minutes"], 20)
+                    self.assertEqual(p_min["summary"]["window_minutes"], 20)
+                    self.assertEqual(p_min["http_status_summary"]["total_requests"], 1)
+                    self.assertEqual(p_min["http_status_summary"]["err_5xx"], 0)
+                    self.assertEqual(p_min["http_error_endpoints"], [])
+                    self.assertEqual(
+                        [e["fingerprint"] for e in p_min["top_errors"]],
+                        ["fp:win_new", "fp:win_old"],
+                    )
+                    self.assertEqual(p_min["top_errors"][0]["window_count"], 3)
+                    self.assertEqual(p_min["top_errors"][0]["count"], 3)
+                    self.assertEqual(p_min["top_errors"][1]["window_count"], 2)
+                    self.assertEqual(p_min["top_errors"][1]["count"], 7)
+
+                    # Query via fractional hours=0.5 (30 min)
+                    r_frac = client.get("/stats?hours=0.5&service=repo")
+                    self.assertEqual(r_frac.status_code, 200)
+                    p_frac = r_frac.get_json()
+                    self.assertEqual(p_frac["window_minutes"], 30)
+                    self.assertEqual(p_frac["hours"], 0.5)
+                    self.assertEqual(p_frac["http_status_summary"]["total_requests"], 1)
+                    self.assertEqual(p_frac["http_status_summary"]["err_5xx"], 0)
+
+                    # minutes takes precedence over hours
+                    r_prec = client.get("/stats?minutes=15&hours=24&service=repo")
+                    self.assertEqual(r_prec.status_code, 200)
+                    self.assertEqual(r_prec.get_json()["window_minutes"], 15)
+
+                    # Integer hours=24 remains fully backward-compatible
+                    r_24h = client.get("/stats?hours=24&service=repo")
+                    self.assertEqual(r_24h.status_code, 200)
+                    p_24h = r_24h.get_json()
+                    self.assertEqual(p_24h["hours"], 24)
+                    self.assertEqual(p_24h["window_minutes"], 1440)
+                    self.assertEqual(p_24h["http_status_summary"]["total_requests"], 2)
+                    self.assertEqual(p_24h["http_status_summary"]["err_5xx"], 1)
+                    self.assertEqual(p_24h["top_errors"][0]["fingerprint"], "fp:win_old")
+                    self.assertEqual(p_24h["top_errors"][0]["window_count"], 7)
+
+                    # Invalid / non-finite values fall back cleanly to 24h (1440m)
+                    for bad_q in ("hours=abc", "hours=nan", "hours=inf"):
+                        r_bad = client.get(f"/stats?{bad_q}")
+                        self.assertEqual(r_bad.status_code, 200)
+                        self.assertEqual(r_bad.get_json()["hours"], 24)
+                        self.assertEqual(r_bad.get_json()["window_minutes"], 1440)
                 finally:
                     app_module.starter.get_graceful_shutdown().wait_for_drain(
                         timeout=2, exit_process=False
