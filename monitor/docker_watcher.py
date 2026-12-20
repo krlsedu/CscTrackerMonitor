@@ -2,12 +2,15 @@ from datetime import datetime, timedelta, timezone
 import fnmatch
 import os
 import re
+import socket
 import sys
 import threading
 import time
 from typing import Dict, List, Optional, Set, Tuple
 
 import docker
+import requests
+from urllib3.connection import HTTPConnection
 
 from monitor.alert_engine import AlertEngine
 from monitor.config import MonitorConfig
@@ -40,6 +43,31 @@ def _stderr(msg: str) -> None:
         sys.stderr.write(f"[DockerWatcher] {msg}\n")
     except Exception:
         pass
+
+
+def _build_tcp_keepalive_socket_options() -> List[tuple]:
+    opts = list(HTTPConnection.default_socket_options)
+    opts.append((socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1))
+    if hasattr(socket, "TCP_KEEPIDLE"):
+        opts.append((socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 30))
+    if hasattr(socket, "TCP_KEEPINTVL"):
+        opts.append((socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10))
+    if hasattr(socket, "TCP_KEEPCNT"):
+        opts.append((socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3))
+    return opts
+
+
+class _TCPKeepAliveHTTPAdapter(requests.adapters.HTTPAdapter):
+    """HTTPAdapter enabling TCP keepalive socket options for long-lived Docker streams."""
+
+    def __init__(self, socket_options: Optional[List[tuple]] = None, **kwargs):
+        self._socket_options = list(socket_options) if socket_options else None
+        super().__init__(**kwargs)
+
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        if self._socket_options:
+            pool_kwargs["socket_options"] = self._socket_options
+        super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
 
 
 def resolve_container_service_name(container_name: str, labels: Optional[dict]) -> str:
@@ -185,6 +213,9 @@ class DockerWatcher:
         self._multiline_lock = threading.Lock()
         self._workers_lock = threading.Lock()
         self._host_lock = threading.Lock()
+        self._client_lock = threading.Lock()
+        self._events_stream_lock = threading.Lock()
+        self._active_events_stream = None
         self._online: bool = True
         self._offline_since_mono: Optional[float] = None
         self._offline_alerted: bool = False
@@ -195,18 +226,69 @@ class DockerWatcher:
         self._container_app_map: Dict[str, str] = {}
         self._container_meta: Dict[str, dict] = {}
         self._events_thread: Optional[threading.Thread] = None
+        self._reconcile_thread: Optional[threading.Thread] = None
         self._flush_thread: Optional[threading.Thread] = None
 
+    def _configure_remote_keepalive(self, client) -> None:
+        if self.is_local or not self.docker_url.lower().startswith(
+            ("tcp://", "http://", "https://")
+        ):
+            return
+        api = getattr(client, "api", None)
+        if not isinstance(api, requests.Session):
+            return
+        pool_size = max(10, int(self.config.docker_max_pool_size))
+        adapter = _TCPKeepAliveHTTPAdapter(
+            socket_options=_build_tcp_keepalive_socket_options(),
+            pool_connections=pool_size,
+            pool_maxsize=pool_size,
+        )
+        api.mount("http://", adapter)
+        api.mount("https://", adapter)
+
     def _get_client(self):
-        if self._client is None:
-            kwargs = {
-                "base_url": self.docker_url,
-                "max_pool_size": self.config.docker_max_pool_size,
-            }
-            if not self.is_local:
-                kwargs["timeout"] = self.config.remote_docker_timeout
-            self._client = docker.DockerClient(**kwargs)
-        return self._client
+        with self._client_lock:
+            if self._client is None:
+                kwargs = {
+                    "base_url": self.docker_url,
+                    "max_pool_size": self.config.docker_max_pool_size,
+                }
+                if not self.is_local:
+                    kwargs["timeout"] = self.config.remote_docker_timeout
+                client = docker.DockerClient(**kwargs)
+                self._configure_remote_keepalive(client)
+                self._client = client
+            return self._client
+
+    def _close_events_stream(self) -> None:
+        with self._events_stream_lock:
+            stream = self._active_events_stream
+            self._active_events_stream = None
+        if stream is not None and hasattr(stream, "close"):
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    def _reset_client(self) -> None:
+        self._close_events_stream()
+        old_client = None
+        with self._client_lock:
+            if self._client is not None and self._external_client is None:
+                old_client = self._client
+                self._client = None
+        if old_client is not None:
+            try:
+                old_client.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _ping_client(client) -> None:
+        ping_fn = getattr(client, "ping", None)
+        if callable(ping_fn):
+            if ping_fn() is False:
+                raise ConnectionError("Docker daemon ping returned False")
 
     def _mark_host_online(
         self,
@@ -339,6 +421,13 @@ class DockerWatcher:
         )
         self._events_thread.start()
 
+        self._reconcile_thread = threading.Thread(
+            target=self._run_reconcile_loop,
+            daemon=True,
+            name=f"docker-reconcile-{self.host_name[:12]}",
+        )
+        self._reconcile_thread.start()
+
         self._flush_thread = threading.Thread(
             target=self._run_multiline_flusher,
             daemon=True,
@@ -348,6 +437,7 @@ class DockerWatcher:
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._close_events_stream()
         with self._workers_lock:
             workers = list(self._workers.items())
             self._workers.clear()
@@ -360,6 +450,8 @@ class DockerWatcher:
 
         if self._events_thread is not None:
             self._events_thread.join(timeout=2.0)
+        if self._reconcile_thread is not None:
+            self._reconcile_thread.join(timeout=2.0)
         if self._flush_thread is not None:
             self._flush_thread.join(timeout=2.0)
 
@@ -368,27 +460,73 @@ class DockerWatcher:
         for ev in remaining:
             self._process_consolidated_event(ev.container_name, ev)
 
-        if self._client is not None and self._external_client is None:
-            try:
-                self._client.close()
-            except Exception:
-                pass
-            self._client = None
+        self._reset_client()
 
-    def _discover_existing_containers(self, from_boot: bool = True) -> bool:
+    def _run_reconcile_loop(self) -> None:
+        interval = max(10, int(self.config.reconcile_interval_seconds))
+        while not self._stop_event.wait(interval):
+            try:
+                self.reconcile_containers(from_boot=True)
+            except Exception as exc:
+                if not self._stop_event.is_set():
+                    _stderr(f"Erro na reconciliação do host {self.host_name}: {exc}")
+
+    def reconcile_containers(
+        self,
+        from_boot: bool = True,
+        now_mono: Optional[float] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> bool:
+        with self._host_lock:
+            was_online = self._online
+
         try:
-            containers = self._get_client().containers.list()
+            client = self._get_client()
+            self._ping_client(client)
+            containers = client.containers.list()
         except Exception as exc:
-            _stderr(f"Falha ao listar containers no host {self.host_name}: {exc}")
-            self._mark_host_offline(str(exc))
+            _stderr(f"Falha ao reconciliar containers no host {self.host_name}: {exc}")
+            self._mark_host_offline(str(exc), now_mono=now_mono, now_utc=now_utc)
+            self._reset_client()
             return False
 
-        self._mark_host_online()
+        self._mark_host_online(now_mono=now_mono, now_utc=now_utc)
+
+        running_ids: Set[str] = set()
         for container in containers:
-            self._attach_container(container, from_boot=from_boot)
+            cid = getattr(container, "id", "")
+            if cid:
+                running_ids.add(cid)
+
+        with self._workers_lock:
+            prev_count = len(self._workers)
+            orphan_cids = [
+                cid
+                for cid, (_, thread) in self._workers.items()
+                if cid not in running_ids or not thread.is_alive()
+            ]
+
+        for cid in orphan_cids:
+            self._detach_container(cid)
+
+        attached = 0
+        for container in containers:
+            cid = getattr(container, "id", "")
+            with self._workers_lock:
+                already_watched = bool(cid and cid in self._workers)
+            if not already_watched:
+                if self._attach_container(container, from_boot=from_boot):
+                    attached += 1
+
+        if not self.is_local and (not was_online or (prev_count == 0 and attached > 0)):
+            self._close_events_stream()
+
         return True
 
-    def _attach_container(self, container, from_boot: bool = False) -> None:
+    def _discover_existing_containers(self, from_boot: bool = True) -> bool:
+        return self.reconcile_containers(from_boot=from_boot)
+
+    def _attach_container(self, container, from_boot: bool = False) -> bool:
         cid = getattr(container, "id", "")
         attrs = getattr(container, "attrs", {}) or {}
         config_block = attrs.get("Config") or {}
@@ -404,7 +542,7 @@ class DockerWatcher:
             exclude_patterns=self.config.exclude_containers,
             is_local=self.is_local,
         ):
-            return
+            return False
 
         default_app = resolve_container_service_name(cname, labels)
         anom_val = str(labels.get("logmonitor.anomaly", "")).strip().lower()
@@ -425,7 +563,7 @@ class DockerWatcher:
 
         with self._workers_lock:
             if cid in self._workers:
-                return
+                return False
             c_stop = threading.Event()
             t = threading.Thread(
                 target=self._watch_container_logs,
@@ -449,6 +587,7 @@ class DockerWatcher:
             }
             self.metrics.set_monitored_containers(len(self._workers), host=self.host_name)
             t.start()
+            return True
 
     def _detach_container(self, cid: str) -> None:
         with self._workers_lock:
@@ -503,9 +642,11 @@ class DockerWatcher:
             if leftover is not None:
                 self._process_consolidated_event(cid, leftover)
             with self._workers_lock:
-                self._workers.pop(cid, None)
-                self._container_meta.pop(cid, None)
-                self.metrics.set_monitored_containers(len(self._workers), host=self.host_name)
+                current = self._workers.get(cid)
+                if current is not None and current[0] is c_stop:
+                    self._workers.pop(cid, None)
+                    self._container_meta.pop(cid, None)
+                    self.metrics.set_monitored_containers(len(self._workers), host=self.host_name)
 
     def consume_container_stream(
         self,
@@ -672,6 +813,7 @@ class DockerWatcher:
         backoff = 5.0
         first_iter = True
         while not self._stop_event.is_set():
+            events = None
             try:
                 if not first_iter:
                     if not self._discover_existing_containers(from_boot=True):
@@ -685,27 +827,39 @@ class DockerWatcher:
                     decode=True,
                     filters={"type": "container"},
                 )
+                with self._events_stream_lock:
+                    self._active_events_stream = events
                 self._mark_host_online()
                 backoff = 5.0
                 for event in events:
                     if self._stop_event.is_set():
                         break
+                    with self._host_lock:
+                        self._last_seen_utc = datetime.now(timezone.utc)
                     self.handle_docker_event(event)
                     ev_time = event.get("time")
                     if isinstance(ev_time, (int, float)) and ev_time > since_ts:
                         since_ts = int(ev_time)
+                if not self._stop_event.is_set():
+                    with self._host_lock:
+                        is_online = self._online
+                    self._stop_event.wait(1.0 if is_online else backoff)
             except Exception as exc:
                 if not self._stop_event.is_set():
                     _stderr(f"Reconectando listener de eventos Docker ({self.host_name}): {exc}")
                     self._mark_host_offline(str(exc))
-                    if self._client is not None and self._external_client is None:
-                        try:
-                            self._client.close()
-                        except Exception:
-                            pass
-                        self._client = None
+                    self._reset_client()
                     self._stop_event.wait(backoff)
                     backoff = min(30.0, backoff * 2.0)
+            finally:
+                with self._events_stream_lock:
+                    if self._active_events_stream is events:
+                        self._active_events_stream = None
+                if events is not None and hasattr(events, "close"):
+                    try:
+                        events.close()
+                    except Exception:
+                        pass
 
     def handle_docker_event(self, event: dict) -> None:
         if not isinstance(event, dict):

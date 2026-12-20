@@ -2,17 +2,21 @@ from datetime import datetime, timedelta, timezone
 import inspect
 import json
 import os
+import socket
 import tempfile
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
 from docker.api.container import ContainerApiMixin
+import requests
 
 from monitor.ai_provider import NullAIProvider
 from monitor.alert_engine import AlertEngine
 from monitor.config import MonitorConfig
 from monitor.docker_watcher import (
     DockerWatcher,
+    _TCPKeepAliveHTTPAdapter,
     is_critical_docker_event,
     resolve_container_service_name,
     should_monitor_container,
@@ -386,6 +390,203 @@ class TestDockerWatcher(unittest.TestCase):
         meta_by_id = {c["container_id"]: c for c in watcher.get_monitored_containers_info()}
         for cid, _, _, expected in cases:
             self.assertEqual(meta_by_id[cid]["watch_http"], expected, msg=f"Failed for {cid}")
+
+    def test_remote_tcp_client_mounts_keepalive_adapter(self):
+        cfg = MonitorConfig(
+            db_path=self.db_path,
+            docker_max_pool_size=48,
+            remote_docker_timeout=15,
+        )
+        remote_watcher = DockerWatcher(
+            config=cfg,
+            storage=self.storage,
+            metrics=self.metrics,
+            alert_engine=self.alert_engine,
+            host_name="RemoteNodeA",
+            docker_url="tcp://192.0.2.10:7007",
+            is_local=False,
+        )
+        fake_remote_client = MagicMock()
+        fake_remote_client.api = requests.Session()
+        remote_watcher._configure_remote_keepalive(fake_remote_client)
+
+        http_adapter = fake_remote_client.api.get_adapter("http://192.0.2.10:7007")
+        https_adapter = fake_remote_client.api.get_adapter("https://192.0.2.10:7007")
+        self.assertIsInstance(http_adapter, _TCPKeepAliveHTTPAdapter)
+        self.assertIsInstance(https_adapter, _TCPKeepAliveHTTPAdapter)
+        self.assertIn((socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1), http_adapter._socket_options)
+        self.assertEqual(http_adapter._pool_maxsize, 48)
+        fake_remote_client.api.close()
+
+        local_watcher = DockerWatcher(
+            config=cfg,
+            storage=self.storage,
+            metrics=self.metrics,
+            alert_engine=self.alert_engine,
+            host_name="LocalHost",
+            docker_url="unix:///var/run/docker.sock",
+            is_local=True,
+        )
+        fake_local_client = MagicMock()
+        fake_local_client.api = requests.Session()
+        local_watcher._configure_remote_keepalive(fake_local_client)
+        self.assertNotIsInstance(
+            fake_local_client.api.get_adapter("http://localhost"),
+            _TCPKeepAliveHTTPAdapter,
+        )
+        fake_local_client.api.close()
+
+    def test_reconcile_recovers_after_silent_stream_drop_and_updates_health(self):
+        cfg = MonitorConfig(
+            db_path=self.db_path,
+            reconcile_interval_seconds=60,
+        )
+
+        def _make_container(cid: str, name: str, release_ev: threading.Event):
+            c = MagicMock()
+            c.id = cid
+            c.name = f"/{name}"
+            c.labels = {"com.docker.compose.service": name}
+            c.attrs = {"Name": f"/{name}", "Config": {"Labels": c.labels}}
+
+            def _logs_stream(**_kwargs):
+                release_ev.wait(timeout=5.0)
+                return iter(())
+
+            c.logs.side_effect = _logs_stream
+            return c
+
+        drop_round_1 = threading.Event()
+        hold_round_2 = threading.Event()
+        c1_r1 = _make_container("cid-remote-1", "svc-a", drop_round_1)
+        c2_r1 = _make_container("cid-remote-2", "svc-b", drop_round_1)
+        c1_r2 = _make_container("cid-remote-1", "svc-a", hold_round_2)
+        c2_r2 = _make_container("cid-remote-2", "svc-b", hold_round_2)
+
+        fake_client = MagicMock()
+        fake_client.ping.return_value = True
+        fake_client.containers.list.return_value = [c1_r1, c2_r1]
+
+        watcher = DockerWatcher(
+            config=cfg,
+            storage=self.storage,
+            metrics=self.metrics,
+            alert_engine=self.alert_engine,
+            docker_client=fake_client,
+            boot_ts=self.boot_ts,
+            host_name="RemoteNodeA",
+            docker_url="tcp://192.0.2.10:7007",
+            is_local=False,
+        )
+
+        try:
+            t0 = datetime(2026, 12, 14, 10, 0, 0, tzinfo=timezone.utc)
+            self.assertTrue(watcher.reconcile_containers(now_mono=10.0, now_utc=t0))
+            self.assertEqual(watcher.get_monitored_count(), 2)
+            st0 = watcher.get_host_status()
+            self.assertTrue(st0["online"])
+            self.assertEqual(st0["last_seen"], "2026-12-14T10:00:00Z")
+
+            # Simulate remote agent restart: all log streams exit silently -> monitored_containers drops to 0
+            stuck_events = MagicMock()
+            watcher._active_events_stream = stuck_events
+            drop_round_1.set()
+            with watcher._workers_lock:
+                threads = [t for _, t in watcher._workers.values()]
+            for t in threads:
+                t.join(timeout=2.0)
+            self.assertEqual(watcher.get_monitored_count(), 0)
+
+            # While daemon is unreachable, ping fails -> health reflects online=False + last_error and cancels events
+            t1 = datetime(2026, 12, 14, 10, 1, 0, tzinfo=timezone.utc)
+            fake_client.ping.side_effect = ConnectionError("connection reset by peer")
+            self.assertFalse(watcher.reconcile_containers(now_mono=70.0, now_utc=t1))
+            st1 = watcher.get_host_status()
+            self.assertFalse(st1["online"])
+            self.assertIn("connection reset", st1["last_error"])
+            self.assertEqual(st1["last_seen"], "2026-12-14T10:00:00Z")
+            stuck_events.close.assert_called_once()
+
+            # Daemon comes back -> reconciliation reattaches both containers and refreshes last_seen
+            t2 = datetime(2026, 12, 14, 10, 2, 0, tzinfo=timezone.utc)
+            fake_client.ping.side_effect = None
+            fake_client.ping.return_value = True
+            fake_client.containers.list.return_value = [c1_r2, c2_r2]
+            self.assertTrue(watcher.reconcile_containers(now_mono=130.0, now_utc=t2))
+            self.assertEqual(watcher.get_monitored_count(), 2)
+            st2 = watcher.get_host_status()
+            self.assertTrue(st2["online"])
+            self.assertEqual(st2["last_error"], "")
+            self.assertEqual(st2["last_seen"], "2026-12-14T10:02:00Z")
+
+            # Container c2 stops without delivering a die event -> reconciliation removes orphan watcher
+            t3 = datetime(2026, 12, 14, 10, 3, 0, tzinfo=timezone.utc)
+            fake_client.containers.list.return_value = [c1_r2]
+            self.assertTrue(watcher.reconcile_containers(now_mono=190.0, now_utc=t3))
+            self.assertEqual(watcher.get_monitored_count(), 1)
+            self.assertEqual(watcher.get_host_status()["last_seen"], "2026-12-14T10:03:00Z")
+        finally:
+            drop_round_1.set()
+            hold_round_2.set()
+            watcher.stop()
+
+    def test_reconcile_breaks_half_open_events_stream_after_silent_mass_drop(self):
+        drop_ev = threading.Event()
+        hold_ev = threading.Event()
+
+        def _make_container(cid: str, release_ev: threading.Event):
+            c = MagicMock()
+            c.id = cid
+            c.name = "/worker-1"
+            c.labels = {"com.docker.compose.service": "worker"}
+            c.attrs = {"Name": "/worker-1", "Config": {"Labels": c.labels}}
+            c.logs.side_effect = lambda **_kwargs: (release_ev.wait(timeout=5.0), iter(()))[1]
+            return c
+
+        c_r1 = _make_container("cid-halfopen-1", drop_ev)
+        c_r2 = _make_container("cid-halfopen-1", hold_ev)
+
+        fake_client = MagicMock()
+        fake_client.ping.return_value = True
+        fake_client.containers.list.return_value = [c_r1]
+
+        watcher = DockerWatcher(
+            config=self.config,
+            storage=self.storage,
+            metrics=self.metrics,
+            alert_engine=self.alert_engine,
+            docker_client=fake_client,
+            boot_ts=self.boot_ts,
+            host_name="RemoteNodeB",
+            docker_url="tcp://192.0.2.11:7007",
+            is_local=False,
+        )
+        try:
+            t0 = datetime(2026, 12, 14, 11, 0, 0, tzinfo=timezone.utc)
+            self.assertTrue(watcher.reconcile_containers(now_utc=t0))
+            self.assertEqual(watcher.get_monitored_count(), 1)
+
+            # Sidecar restarted quickly: ping already succeeds, host still marked online,
+            # but log watchers dropped to 0 while events stream stayed half-open.
+            half_open_events = MagicMock()
+            watcher._active_events_stream = half_open_events
+            drop_ev.set()
+            with watcher._workers_lock:
+                threads = [t for _, t in watcher._workers.values()]
+            for t in threads:
+                t.join(timeout=2.0)
+            self.assertEqual(watcher.get_monitored_count(), 0)
+
+            fake_client.containers.list.return_value = [c_r2]
+            t1 = datetime(2026, 12, 14, 11, 1, 0, tzinfo=timezone.utc)
+            self.assertTrue(watcher.reconcile_containers(now_utc=t1))
+            self.assertEqual(watcher.get_monitored_count(), 1)
+            self.assertEqual(watcher.get_host_status()["last_seen"], "2026-12-14T11:01:00Z")
+            half_open_events.close.assert_called_once()
+        finally:
+            drop_ev.set()
+            hold_ev.set()
+            watcher.stop()
 
 
 if __name__ == "__main__":

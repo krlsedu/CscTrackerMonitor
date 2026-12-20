@@ -100,6 +100,7 @@ class MonitorConfig:
     remote_hosts: Tuple[Tuple[str, str], ...] = ()
     remote_docker_timeout: int = 15
     host_offline_minutes: int = 3
+    reconcile_interval_seconds: int = 60
     opt_out_label: str = "logmonitor.enabled"
     exclude_containers: Tuple[str, ...] = ()
     db_path: str = "/app/data/monitor.db"
@@ -190,6 +191,7 @@ class MonitorConfig:
         self.known_cooldown_minutes = self.error_cooldown_minutes
         self.critical_threshold_ratio = max(0.01, float(self.critical_threshold_ratio))
         self.docker_max_pool_size = max(10, int(self.docker_max_pool_size))
+        self.reconcile_interval_seconds = max(10, int(self.reconcile_interval_seconds))
         self.noise_rate_limit_per_minute = max(1, int(self.noise_rate_limit_per_minute))
         self.service_rate_limit = max(0, int(self.service_rate_limit))
         self.service_rate_window_minutes = max(1, int(self.service_rate_window_minutes))
@@ -267,6 +269,9 @@ class MonitorConfig:
             ),
             host_offline_minutes=_get_int_env(
                 "MONITOR_HOST_OFFLINE_MINUTES", 3, minimum=1
+            ),
+            reconcile_interval_seconds=_get_int_env(
+                "MONITOR_RECONCILE_INTERVAL_SECONDS", 60, minimum=10
             ),
             opt_out_label=_get_str_env("MONITOR_OPT_OUT_LABEL", "logmonitor.enabled"),
             exclude_containers=_get_csv_tuple("MONITOR_EXCLUDE_CONTAINERS"),
