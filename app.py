@@ -4,7 +4,7 @@ import logging
 import math
 import threading
 import time
-from typing import Optional, Tuple, Union
+from typing import List, Optional, Tuple, Union
 
 from csctracker_py_core.starter import Starter
 from flask import jsonify, request
@@ -106,6 +106,21 @@ def _resolve_stats_window() -> Tuple[Union[int, float], int]:
             pass
 
     return 24, _DEFAULT_STATS_MINUTES
+
+
+def _clean_str_arg(name: str) -> Optional[str]:
+    raw = request.args.get(name)
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def _parse_csv_arg(name: str) -> Optional[List[str]]:
+    raw = _clean_str_arg(name)
+    if not raw:
+        return None
+    items = [part.strip() for part in raw.split(",") if part.strip()]
+    return items or None
 
 
 @app.route("/health", methods=["GET"])
@@ -238,6 +253,135 @@ def get_stats():
         ),
         200,
     )
+
+
+@app.route("/events", methods=["GET"])
+def get_docker_events():
+    hours, window_minutes = _resolve_stats_window()
+    limit = _bounded_int_arg("limit", default=50, minimum=1, maximum=200)
+    host_filter = _clean_str_arg("host")
+    app_filter = _clean_str_arg("app")
+    service_filter = _clean_str_arg("service")
+    container_filter = _clean_str_arg("container")
+    action_list = _parse_csv_arg("action") or _parse_csv_arg("event_type")
+
+    storage = _runtime.get("storage")
+    events = (
+        storage.get_docker_events(
+            minutes=window_minutes,
+            host_name=host_filter,
+            app_name=app_filter,
+            service_name=service_filter,
+            container_name=container_filter,
+            event_types=action_list,
+            limit=limit,
+        )
+        if storage is not None
+        else []
+    )
+    return (
+        jsonify(
+            {
+                "status": "UP",
+                "hours": hours,
+                "window_minutes": window_minutes,
+                "host_filter": host_filter,
+                "app_filter": app_filter,
+                "service_filter": service_filter,
+                "container_filter": container_filter,
+                "action_filter": action_list,
+                "count": len(events),
+                "events": events,
+            }
+        ),
+        200,
+    )
+
+
+@app.route("/errors", methods=["GET"])
+def get_errors_detail():
+    hours, window_minutes = _resolve_stats_window()
+    limit = _bounded_int_arg("limit", default=20, minimum=1, maximum=100)
+    host_filter = _clean_str_arg("host")
+    app_filter = _clean_str_arg("app")
+    service_filter = _clean_str_arg("service")
+    level_list = _parse_csv_arg("level")
+
+    storage = _runtime.get("storage")
+    detector = _runtime.get("anomaly_detector")
+
+    errors = (
+        storage.get_top_errors(
+            minutes=window_minutes,
+            host_name=host_filter,
+            app_name=app_filter,
+            service_name=service_filter,
+            levels=level_list,
+            limit=limit,
+        )
+        if storage is not None
+        else []
+    )
+    recent_anoms = detector.get_recent_anomalies() if detector is not None else []
+    if host_filter:
+        recent_anoms = [
+            a
+            for a in recent_anoms
+            if str(a.get("host_name", "")).lower() == host_filter.lower()
+        ]
+    if app_filter:
+        recent_anoms = [
+            a
+            for a in recent_anoms
+            if str(a.get("app_name", "")).lower() == app_filter.lower()
+        ]
+    if service_filter:
+        recent_anoms = [
+            a
+            for a in recent_anoms
+            if str(a.get("service_name", "")).lower() == service_filter.lower()
+        ]
+
+    return (
+        jsonify(
+            {
+                "status": "UP",
+                "hours": hours,
+                "window_minutes": window_minutes,
+                "host_filter": host_filter,
+                "app_filter": app_filter,
+                "service_filter": service_filter,
+                "level_filter": level_list,
+                "count": len(errors),
+                "errors": errors,
+                "recent_anomalies": recent_anoms,
+            }
+        ),
+        200,
+    )
+
+
+@app.route("/containers/<path:container_ref>/inspect", methods=["GET"])
+def inspect_container_endpoint(container_ref: str):
+    host_filter = _clean_str_arg("host")
+    watcher = _runtime.get("watcher")
+    if watcher is None or not hasattr(watcher, "inspect_container"):
+        return (
+            jsonify(
+                {
+                    "status": "UNAVAILABLE",
+                    "error": "Docker watcher is not initialized",
+                }
+            ),
+            503,
+        )
+    info, err, status_code = watcher.inspect_container(
+        container_ref=container_ref,
+        host_name=host_filter,
+    )
+    if err is not None:
+        return jsonify({"status": "ERROR", "error": err}), status_code
+    return jsonify({"status": "UP", "container": info}), 200
 
 
 def start_background_services(

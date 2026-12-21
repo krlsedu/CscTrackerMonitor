@@ -1365,6 +1365,53 @@ class MonitorStorage:
         )
         return items[:limit]
 
+    def get_docker_events(
+        self,
+        hours: float = 24,
+        host_name: Optional[str] = None,
+        app_name: Optional[str] = None,
+        service_name: Optional[str] = None,
+        container_name: Optional[str] = None,
+        event_types: Optional[List[str]] = None,
+        limit: int = 50,
+        minutes: Optional[int] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> List[dict]:
+        self.flush()
+        _, cutoff_iso, _ = self._resolve_window_cutoffs(
+            hours=hours, minutes=minutes, now_utc=now_utc
+        )
+        where_sql, filter_params = self._build_filter_clauses(
+            app_name, service_name, None, host_name=host_name
+        )
+        extra_clauses = []
+        extra_params: list = []
+        if container_name and container_name.strip():
+            extra_clauses.append("LOWER(container_name) = LOWER(?)")
+            extra_params.append(container_name.strip())
+        clean_types = [
+            t.strip().lower() for t in (event_types or []) if isinstance(t, str) and t.strip()
+        ]
+        if clean_types:
+            placeholders = ", ".join("?" for _ in clean_types)
+            extra_clauses.append(f"LOWER(event_type) IN ({placeholders})")
+            extra_params.extend(clean_types)
+        if extra_clauses:
+            where_sql = f"{where_sql} AND " + " AND ".join(extra_clauses)
+        with self._db_lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT id, ts, host_name, app_name, service_name,
+                       container_name, event_type, exit_code, details
+                FROM docker_events
+                WHERE ts >= ? {where_sql}
+                ORDER BY ts DESC, id DESC
+                LIMIT ?
+                """,
+                [cutoff_iso, *filter_params, *extra_params, limit],
+            ).fetchall()
+            return [dict(r) for r in rows]
+
     def get_top_errors(
         self,
         hours: float = 24,
@@ -1372,6 +1419,7 @@ class MonitorStorage:
         service_name: Optional[str] = None,
         match_any: Optional[str] = None,
         host_name: Optional[str] = None,
+        levels: Optional[List[str]] = None,
         limit: int = 10,
         minutes: Optional[int] = None,
         now_utc: Optional[datetime] = None,
@@ -1386,6 +1434,13 @@ class MonitorStorage:
         ef_where_sql, ef_filter_params = self._build_filter_clauses(
             app_name, service_name, match_any, host_name=host_name, table_alias="ef"
         )
+        clean_levels = [
+            lv.strip().upper() for lv in (levels or []) if isinstance(lv, str) and lv.strip()
+        ]
+        if clean_levels:
+            placeholders = ", ".join("?" for _ in clean_levels)
+            ef_where_sql = f"{ef_where_sql} AND UPPER(ef.level) IN ({placeholders})"
+            ef_filter_params = [*ef_filter_params, *clean_levels]
         with self._db_lock:
             rows = self._conn.execute(
                 f"""

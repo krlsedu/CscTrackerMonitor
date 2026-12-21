@@ -1,11 +1,13 @@
 from datetime import datetime, timedelta, timezone
 import gzip
+import json
 import os
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
 from csctracker_py_core.starter import Starter
+import docker.errors
 
 import app as app_module
 from monitor.config import MonitorConfig
@@ -259,6 +261,332 @@ class TestAppStarter(unittest.TestCase):
                         self.assertEqual(r_bad.status_code, 200)
                         self.assertEqual(r_bad.get_json()["hours"], 24)
                         self.assertEqual(r_bad.get_json()["window_minutes"], 1440)
+                finally:
+                    app_module.starter.get_graceful_shutdown().wait_for_drain(
+                        timeout=2, exit_process=False
+                    )
+
+    def test_events_endpoint_filters_window_host_container_action_and_limit(self):
+        client = app_module.app.test_client()
+
+        empty_resp = client.get("/events")
+        self.assertEqual(empty_resp.status_code, 200)
+        self.assertEqual(empty_resp.get_json()["events"], [])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = MonitorConfig(db_path=os.path.join(tmpdir, "monitor.db"))
+            fake_docker = MagicMock()
+            fake_docker.containers.list.return_value = []
+            fake_docker.events.return_value = iter([])
+
+            with patch.object(app_module.TelegramBot, "start"):
+                runtime = app_module.start_background_services(
+                    config=cfg, docker_client=fake_docker
+                )
+                try:
+                    storage = runtime["storage"]
+                    now = datetime.now(timezone.utc)
+                    storage.record_docker_event(
+                        ts=now - timedelta(minutes=120),
+                        app_name="Vigilante",
+                        container_name="vigilante-1",
+                        event_type="die",
+                        exit_code="137",
+                        details="Old die",
+                        service_name="vigilante",
+                        host_name="Vigilante",
+                    )
+                    storage.record_docker_event(
+                        ts=now - timedelta(minutes=10),
+                        app_name="Vigilante",
+                        container_name="vigilante-1",
+                        event_type="oom",
+                        exit_code="",
+                        details="OOMKilled",
+                        service_name="vigilante",
+                        host_name="Vigilante",
+                    )
+                    storage.record_docker_event(
+                        ts=now - timedelta(minutes=5),
+                        app_name="Vigilante",
+                        container_name="vigilante-1",
+                        event_type="die",
+                        exit_code="137",
+                        details="Exit 137",
+                        service_name="vigilante",
+                        host_name="Vigilante",
+                    )
+                    storage.record_docker_event(
+                        ts=now - timedelta(minutes=3),
+                        app_name="Bff",
+                        container_name="bff-1",
+                        event_type="restart",
+                        exit_code="0",
+                        details="Restarted",
+                        service_name="bff",
+                        host_name="VPS",
+                    )
+
+                    r1 = client.get(
+                        "/events?minutes=30&host=vigilante&container=vigilante-1&action=oom,die&limit=10"
+                    )
+                    self.assertEqual(r1.status_code, 200)
+                    p1 = r1.get_json()
+                    self.assertEqual(p1["window_minutes"], 30)
+                    self.assertEqual(p1["count"], 2)
+                    self.assertEqual(
+                        [e["event_type"] for e in p1["events"]],
+                        ["die", "oom"],
+                    )
+                    self.assertEqual(p1["events"][0]["exit_code"], "137")
+
+                    r2 = client.get("/events?hours=24&event_type=restart&host=VPS")
+                    self.assertEqual(r2.status_code, 200)
+                    p2 = r2.get_json()
+                    self.assertEqual(p2["count"], 1)
+                    self.assertEqual(p2["events"][0]["service_name"], "bff")
+
+                    r_lim = client.get("/events?hours=24&limit=1")
+                    self.assertEqual(r_lim.status_code, 200)
+                    self.assertEqual(r_lim.get_json()["count"], 1)
+                finally:
+                    app_module.starter.get_graceful_shutdown().wait_for_drain(
+                        timeout=2, exit_process=False
+                    )
+
+    def test_errors_endpoint_filters_level_host_service_and_recent_anomalies(self):
+        client = app_module.app.test_client()
+
+        empty_resp = client.get("/errors")
+        self.assertEqual(empty_resp.status_code, 200)
+        self.assertEqual(empty_resp.get_json()["errors"], [])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = MonitorConfig(db_path=os.path.join(tmpdir, "monitor.db"))
+            fake_docker = MagicMock()
+            fake_docker.containers.list.return_value = []
+            fake_docker.events.return_value = iter([])
+
+            with patch.object(app_module.TelegramBot, "start"):
+                runtime = app_module.start_background_services(
+                    config=cfg, docker_client=fake_docker
+                )
+                try:
+                    storage = runtime["storage"]
+                    now = datetime.now(timezone.utc)
+                    storage.record_error(
+                        "fp:crit1", "Vigilante", "CRITICAL", now - timedelta(minutes=2),
+                        "OOMKilled container", service_name="vigilante", host_name="Vigilante",
+                    )
+                    storage.record_error(
+                        "fp:err1", "Vigilante", "ERROR", now - timedelta(minutes=2),
+                        "RTSP timeout", service_name="vigilante", host_name="Vigilante",
+                    )
+                    storage.record_error(
+                        "fp:warn1", "Bff", "WARNING", now - timedelta(minutes=2),
+                        "Slow upstream", service_name="bff", host_name="VPS",
+                    )
+
+                    detector = runtime["anomaly_detector"]
+                    with patch.object(
+                        detector,
+                        "get_recent_anomalies",
+                        return_value=[
+                            {
+                                "host_name": "Vigilante",
+                                "app_name": "Vigilante",
+                                "service_name": "vigilante",
+                                "anomaly_type": "crash_loop",
+                            },
+                            {
+                                "host_name": "VPS",
+                                "app_name": "Bff",
+                                "service_name": "bff",
+                                "anomaly_type": "http_latency",
+                            },
+                        ],
+                    ):
+                        r_crit = client.get(
+                            "/errors?minutes=30&host=Vigilante&service=vigilante&level=CRITICAL"
+                        )
+                        self.assertEqual(r_crit.status_code, 200)
+                        p_crit = r_crit.get_json()
+                        self.assertEqual(p_crit["count"], 1)
+                        self.assertEqual(p_crit["errors"][0]["fingerprint"], "fp:crit1")
+                        self.assertEqual(p_crit["errors"][0]["window_count"], 1)
+                        self.assertEqual(len(p_crit["recent_anomalies"]), 1)
+                        self.assertEqual(
+                            p_crit["recent_anomalies"][0]["anomaly_type"], "crash_loop"
+                        )
+
+                        r_multi = client.get("/errors?minutes=30&level=ERROR,WARNING&limit=10")
+                        self.assertEqual(r_multi.status_code, 200)
+                        fps = {e["fingerprint"] for e in r_multi.get_json()["errors"]}
+                        self.assertEqual(fps, {"fp:err1", "fp:warn1"})
+                finally:
+                    app_module.starter.get_graceful_shutdown().wait_for_drain(
+                        timeout=2, exit_process=False
+                    )
+
+    def test_inspect_container_endpoint_sanitizes_secrets_and_handles_multihost(self):
+        client = app_module.app.test_client()
+
+        unavail = client.get("/containers/vigilante/inspect")
+        self.assertEqual(unavail.status_code, 503)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = MonitorConfig(
+                db_path=os.path.join(tmpdir, "monitor.db"),
+                host_name="VPS",
+                remote_hosts=(("Vigilante", "tcp://127.0.0.1:2375"),),
+            )
+            fake_vps = MagicMock()
+            fake_vps.containers.list.return_value = []
+            fake_vps.events.return_value = iter([])
+
+            fake_vigilante = MagicMock()
+            fake_vigilante.containers.list.return_value = []
+            fake_vigilante.events.return_value = iter([])
+
+            raw_attrs = {
+                "Id": "abcdef1234567890abcdef1234567890",
+                "Name": "/vigilante",
+                "Created": "2026-12-20T10:00:00Z",
+                "Image": "sha256:1111",
+                "RestartCount": 3,
+                "Config": {
+                    "Image": "example/vigilante:1.0.0",
+                    "Env": [
+                        "DB_PASSWORD=supersecret_db_pwd",
+                        "API_TOKEN=tok_very_secret_value",
+                        "LOG_LEVEL=INFO",
+                    ],
+                    "Labels": {
+                        "com.docker.compose.service": "vigilante",
+                        "custom.secret_token": "should_never_leak_label",
+                    },
+                },
+                "State": {
+                    "Status": "exited",
+                    "Running": False,
+                    "Paused": False,
+                    "Restarting": False,
+                    "OOMKilled": True,
+                    "Dead": False,
+                    "Pid": 0,
+                    "ExitCode": 137,
+                    "Error": "Killed with Bearer secret_bearer_xyz",
+                    "StartedAt": "2026-12-20T10:00:01Z",
+                    "FinishedAt": "2026-12-20T12:00:00Z",
+                    "Health": {
+                        "Status": "unhealthy",
+                        "FailingStreak": 2,
+                        "Log": [
+                            {
+                                "Start": "2026-12-20T11:59:00Z",
+                                "End": "2026-12-20T11:59:01Z",
+                                "ExitCode": 1,
+                                "Output": "auth failed token=health_secret_999",
+                            }
+                        ],
+                    },
+                },
+                "HostConfig": {
+                    "Memory": 4294967296,
+                    "MemoryReservation": 0,
+                    "MemorySwap": 4294967296,
+                    "NanoCpus": 2000000000,
+                    "CpuQuota": 0,
+                    "CpuPeriod": 0,
+                    "CpuShares": 1024,
+                    "RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0},
+                    "NetworkMode": "bridge",
+                },
+                "Mounts": [
+                    {
+                        "Type": "bind",
+                        "Source": "/data/snapshots",
+                        "Destination": "/app/snapshots",
+                        "Mode": "ro",
+                        "RW": False,
+                    }
+                ],
+                "NetworkSettings": {
+                    "Networks": {
+                        "app_net": {"IPAddress": "172.18.0.5", "Aliases": ["vigilante"]}
+                    }
+                },
+            }
+
+            fake_container = MagicMock()
+            fake_container.attrs = raw_attrs
+
+            def _vps_get(ref):
+                if ref == "shared-name":
+                    return fake_container
+                raise docker.errors.NotFound("not found")
+
+            def _vig_get(ref):
+                if ref in {"vigilante", "shared-name"}:
+                    return fake_container
+                raise docker.errors.NotFound("not found")
+
+            fake_vps.containers.get.side_effect = _vps_get
+            fake_vigilante.containers.get.side_effect = _vig_get
+
+            with patch.object(app_module.TelegramBot, "start"):
+                runtime = app_module.start_background_services(
+                    config=cfg, docker_client=fake_vps
+                )
+                try:
+                    # Inject fake remote client on second watcher
+                    runtime["watcher"].watchers[1]._external_client = fake_vigilante
+                    runtime["watcher"].watchers[1]._client = fake_vigilante
+
+                    r_ok = client.get("/containers/vigilante/inspect")
+                    self.assertEqual(r_ok.status_code, 200)
+                    payload = r_ok.get_json()
+                    c = payload["container"]
+                    self.assertEqual(c["host_name"], "Vigilante")
+                    self.assertEqual(c["id"], "abcdef123456")
+                    self.assertEqual(c["restart_count"], 3)
+                    self.assertTrue(c["state"]["oom_killed"])
+                    self.assertEqual(c["state"]["exit_code"], 137)
+                    self.assertEqual(c["state"]["health"]["status"], "unhealthy")
+                    self.assertEqual(c["host_config"]["memory"], 4294967296)
+                    self.assertEqual(
+                        c["env_keys"], ["API_TOKEN", "DB_PASSWORD", "LOG_LEVEL"]
+                    )
+                    self.assertEqual(c["labels"]["custom.secret_token"], "[REDACTED]")
+                    self.assertEqual(c["labels"]["com.docker.compose.service"], "vigilante")
+
+                    dumped = json.dumps(payload)
+                    for secret in (
+                        "supersecret_db_pwd",
+                        "tok_very_secret_value",
+                        "should_never_leak_label",
+                        "secret_bearer_xyz",
+                        "health_secret_999",
+                    ):
+                        self.assertNotIn(secret, dumped)
+
+                    # Ambiguous across multiple hosts without ?host= -> 409
+                    r_conflict = client.get("/containers/shared-name/inspect")
+                    self.assertEqual(r_conflict.status_code, 409)
+
+                    # Disambiguated with ?host=VPS -> 200
+                    r_disamb = client.get("/containers/shared-name/inspect?host=VPS")
+                    self.assertEqual(r_disamb.status_code, 200)
+                    self.assertEqual(r_disamb.get_json()["container"]["host_name"], "VPS")
+
+                    # Unknown container / host -> 404
+                    self.assertEqual(
+                        client.get("/containers/does-not-exist/inspect").status_code, 404
+                    )
+                    self.assertEqual(
+                        client.get("/containers/vigilante/inspect?host=Unknown").status_code,
+                        404,
+                    )
                 finally:
                     app_module.starter.get_graceful_shutdown().wait_for_drain(
                         timeout=2, exit_process=False

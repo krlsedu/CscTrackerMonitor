@@ -99,6 +99,9 @@ Servidos via Waitress WSGI (`Starter` do `csctracker-py-core`) na porta `PORT` (
 | `/health` | `GET` | Retorna `{"status": "UP", "monitored_containers": <int>, "hosts": [...]}`. |
 | `/metrics` | `GET` | Exposição Prometheus (suporta `Accept-Encoding: gzip`). |
 | `/stats` | `GET` | Executa `storage.flush()` e retorna resumo JSON em tempo real (`summary`, `top_errors`, `slowest_endpoints`, `http_status_summary`, `http_error_endpoints`, `active_rules`, `recent_anomalies`). |
+| `/events` | `GET` | Executa `storage.flush()` e lista eventos detalhados do ciclo de vida Docker (`ts`, `host_name`, `app_name`, `service_name`, `container_name`, `event_type`, `exit_code`, `details`), filtráveis por `minutes`/`hours`, `host`, `app`, `service`, `container`, `action` (ou `event_type`, aceita lista separada por vírgula) e `limit` (`1..200`, padrão `50`). |
+| `/errors` | `GET` | Executa `storage.flush()` e retorna fingerprints detalhados de erros (`window_count`, `count`, `last_sample`, `ai_summary`) e `recent_anomalies`, filtráveis por `minutes`/`hours`, `host`, `app`, `service`, `level` (separado por vírgula) e `limit` (`1..100`, padrão `20`). |
+| `/containers/<ref>/inspect` | `GET` | Inspeção read-only sanitizada de container (`?host=` opcional). Expõe `state` (`oom_killed`, `exit_code`, `finished_at`, `health`), `restart_count`, `host_config` (`memory`, `nano_cpus`, `restart_policy`), `mounts`, `networks`, `labels` redatadas e **somente `env_keys`** (nunca expõe valores de variáveis de ambiente). |
 
 ### Query Parameters de `/stats`
 

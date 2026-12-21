@@ -157,6 +157,155 @@ def is_critical_docker_event(
     return False, ""
 
 
+_SENSITIVE_KEY_MARKERS = (
+    "secret",
+    "token",
+    "password",
+    "passwd",
+    "pwd",
+    "apikey",
+    "api_key",
+    "api-key",
+    "private",
+    "credential",
+    "cred",
+    "auth",
+    "cookie",
+    "dsn",
+    "signature",
+)
+
+
+def _is_sensitive_key(key: str) -> bool:
+    low = (key or "").strip().lower()
+    if not low:
+        return False
+    return any(marker in low for marker in _SENSITIVE_KEY_MARKERS)
+
+
+def sanitize_container_inspect(attrs: Optional[dict], host_name: str = "") -> dict:
+    """Return a strict read-only allowlist of container inspect metadata with zero secret values."""
+    data = attrs if isinstance(attrs, dict) else {}
+    cfg = data.get("Config") if isinstance(data.get("Config"), dict) else {}
+    state = data.get("State") if isinstance(data.get("State"), dict) else {}
+    host_cfg = data.get("HostConfig") if isinstance(data.get("HostConfig"), dict) else {}
+    net_settings = (
+        data.get("NetworkSettings")
+        if isinstance(data.get("NetworkSettings"), dict)
+        else {}
+    )
+
+    health_raw = state.get("Health")
+    health_obj = None
+    if isinstance(health_raw, dict):
+        raw_log = health_raw.get("Log") if isinstance(health_raw.get("Log"), list) else []
+        trimmed_log = []
+        for entry in raw_log[-5:]:
+            if not isinstance(entry, dict):
+                continue
+            out_txt = sanitize_sensitive_data(str(entry.get("Output") or ""))[:300]
+            trimmed_log.append(
+                {
+                    "start": entry.get("Start"),
+                    "end": entry.get("End"),
+                    "exit_code": entry.get("ExitCode"),
+                    "output": out_txt,
+                }
+            )
+        health_obj = {
+            "status": health_raw.get("Status"),
+            "failing_streak": int(health_raw.get("FailingStreak") or 0),
+            "log": trimmed_log,
+        }
+
+    raw_labels = cfg.get("Labels") if isinstance(cfg.get("Labels"), dict) else {}
+    safe_labels: Dict[str, str] = {}
+    for k, v in raw_labels.items():
+        ks = str(k)
+        if _is_sensitive_key(ks):
+            safe_labels[ks] = "[REDACTED]"
+        else:
+            safe_labels[ks] = sanitize_sensitive_data(str(v))
+
+    raw_env = cfg.get("Env") if isinstance(cfg.get("Env"), list) else []
+    env_keys = sorted(
+        {
+            entry.split("=", 1)[0].strip()
+            for entry in raw_env
+            if isinstance(entry, str) and entry.split("=", 1)[0].strip()
+        }
+    )
+
+    raw_mounts = data.get("Mounts") if isinstance(data.get("Mounts"), list) else []
+    mounts = [
+        {
+            "type": m.get("Type"),
+            "source": m.get("Source"),
+            "destination": m.get("Destination"),
+            "mode": m.get("Mode"),
+            "rw": m.get("RW"),
+        }
+        for m in raw_mounts
+        if isinstance(m, dict)
+    ]
+
+    raw_nets = (
+        net_settings.get("Networks")
+        if isinstance(net_settings.get("Networks"), dict)
+        else {}
+    )
+    networks = {
+        str(net_name): {
+            "ip_address": net_cfg.get("IPAddress"),
+            "aliases": list(net_cfg.get("Aliases") or []),
+        }
+        for net_name, net_cfg in raw_nets.items()
+        if isinstance(net_cfg, dict)
+    }
+
+    cid = str(data.get("Id") or "")
+    state_err = sanitize_sensitive_data(str(state.get("Error") or ""))[:500]
+    return {
+        "host_name": host_name,
+        "id": cid[:12],
+        "full_id": cid,
+        "name": str(data.get("Name") or "").lstrip("/"),
+        "created": data.get("Created"),
+        "image": cfg.get("Image"),
+        "image_id": data.get("Image"),
+        "restart_count": int(data.get("RestartCount") or 0),
+        "state": {
+            "status": state.get("Status"),
+            "running": bool(state.get("Running")),
+            "paused": bool(state.get("Paused")),
+            "restarting": bool(state.get("Restarting")),
+            "oom_killed": bool(state.get("OOMKilled")),
+            "dead": bool(state.get("Dead")),
+            "pid": state.get("Pid"),
+            "exit_code": state.get("ExitCode"),
+            "error": state_err,
+            "started_at": state.get("StartedAt"),
+            "finished_at": state.get("FinishedAt"),
+            "health": health_obj,
+        },
+        "host_config": {
+            "memory": host_cfg.get("Memory"),
+            "memory_reservation": host_cfg.get("MemoryReservation"),
+            "memory_swap": host_cfg.get("MemorySwap"),
+            "nano_cpus": host_cfg.get("NanoCpus"),
+            "cpu_quota": host_cfg.get("CpuQuota"),
+            "cpu_period": host_cfg.get("CpuPeriod"),
+            "cpu_shares": host_cfg.get("CpuShares"),
+            "restart_policy": host_cfg.get("RestartPolicy"),
+            "network_mode": host_cfg.get("NetworkMode"),
+        },
+        "mounts": mounts,
+        "networks": networks,
+        "labels": safe_labels,
+        "env_keys": env_keys,
+    }
+
+
 def detect_self_container_ids() -> Set[str]:
     ids: Set[str] = set()
     try:
@@ -861,6 +1010,20 @@ class DockerWatcher:
                     except Exception:
                         pass
 
+    def inspect_container(self, container_ref: str) -> Optional[dict]:
+        ref = (container_ref or "").strip()
+        if not ref:
+            return None
+        client = self._get_client()
+        try:
+            container = client.containers.get(ref)
+        except docker.errors.NotFound:
+            return None
+        attrs = getattr(container, "attrs", None)
+        if not isinstance(attrs, dict):
+            attrs = {}
+        return sanitize_container_inspect(attrs, host_name=self.host_name)
+
     def handle_docker_event(self, event: dict) -> None:
         if not isinstance(event, dict):
             return
@@ -1005,3 +1168,57 @@ class MultiHostDockerWatcher:
 
     def get_hosts_status(self) -> List[dict]:
         return [w.get_host_status() for w in self.watchers]
+
+    def inspect_container(
+        self, container_ref: str, host_name: Optional[str] = None
+    ) -> Tuple[Optional[dict], Optional[str], int]:
+        ref = (container_ref or "").strip()
+        if not ref:
+            return None, "Container name or ID is required", 400
+
+        target_host = (host_name or "").strip()
+        if target_host:
+            matched_watchers = [
+                w for w in self.watchers if w.host_name.lower() == target_host.lower()
+            ]
+            if not matched_watchers:
+                return None, f"Host '{target_host}' not found", 404
+            watcher = matched_watchers[0]
+            try:
+                info = watcher.inspect_container(ref)
+            except Exception as exc:
+                return (
+                    None,
+                    f"Failed to inspect container on host '{watcher.host_name}': {exc}",
+                    502,
+                )
+            if info is None:
+                return (
+                    None,
+                    f"Container '{ref}' not found on host '{watcher.host_name}'",
+                    404,
+                )
+            return info, None, 200
+
+        matches: List[dict] = []
+        errors: List[str] = []
+        for w in self.watchers:
+            try:
+                info = w.inspect_container(ref)
+                if info is not None:
+                    matches.append(info)
+            except Exception as exc:
+                errors.append(f"{w.host_name}: {exc}")
+
+        if len(matches) == 1:
+            return matches[0], None, 200
+        if len(matches) > 1:
+            hosts_txt = ", ".join(m["host_name"] for m in matches)
+            return (
+                None,
+                f"Container '{ref}' found on multiple hosts ({hosts_txt}); specify ?host=<host_name>",
+                409,
+            )
+        if errors and len(errors) == len(self.watchers):
+            return None, f"Failed to inspect container across hosts: {'; '.join(errors)}", 502
+        return None, f"Container '{ref}' not found", 404

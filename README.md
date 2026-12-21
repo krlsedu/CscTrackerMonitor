@@ -99,6 +99,9 @@ Served via Waitress WSGI (`csctracker-py-core` `Starter`) on `PORT` (default `50
 | `/health` | `GET` | Returns `{"status": "UP", "monitored_containers": <int>, "hosts": [...]}`. |
 | `/metrics` | `GET` | Prometheus text exposition (supports `Accept-Encoding: gzip`). |
 | `/stats` | `GET` | Flushes in-RAM SQLite buffer and returns real-time JSON summary (`summary`, `top_errors`, `slowest_endpoints`, `http_status_summary`, `http_error_endpoints`, `active_rules`, `recent_anomalies`). |
+| `/events` | `GET` | Flushes buffer and lists detailed Docker lifecycle events (`ts`, `host_name`, `app_name`, `service_name`, `container_name`, `event_type`, `exit_code`, `details`) filtered by `minutes`/`hours`, `host`, `app`, `service`, `container`, `action` (or `event_type`, comma-separated), and `limit` (`1..200`, default `50`). |
+| `/errors` | `GET` | Flushes buffer and returns detailed error fingerprints (`window_count`, `count`, `last_sample`, `ai_summary`) and `recent_anomalies` filtered by `minutes`/`hours`, `host`, `app`, `service`, `level` (comma-separated), and `limit` (`1..100`, default `20`). |
+| `/containers/<ref>/inspect` | `GET` | Read-only sanitized container inspect (`?host=` optional). Exposes `state` (`oom_killed`, `exit_code`, `finished_at`, `health`), `restart_count`, `host_config` (`memory`, `nano_cpus`, `restart_policy`), `mounts`, `networks`, redacted `labels`, and **`env_keys` only** (never returns environment variable values). |
 
 ### `/stats` Query Parameters
 
