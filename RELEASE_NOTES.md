@@ -1,14 +1,13 @@
-Release Notes - v26.52.001
+Release Notes - v26.53.001
 
-Abaixo estão as notas de atualização para a versão v26.52.001. Esta versão foca na expansão das capacidades de observabilidade da aplicação, introduzindo novos endpoints de monitoramento para inspeção de containers, eventos e erros em tempo de execução. Além disso, foram atualizadas as documentações internas e registros de contexto para sincronização contínua do desenvolvimento.
+Abaixo estão as notas de atualização para a versão v26.53.001. Esta versão foca no aprimoramento substancial dos mecanismos de triagem inteligente via IA e na introdução da versão 2 do sistema de cache de análises e persistência. Com essas alterações, o sistema ganha maior resiliência no processamento e avaliação de alertas, além de otimizar significativamente os custos e a latência de chamadas a provedores externos de IA.
 
 ## 🚀 Features
-* **Monitoramento e Observabilidade:** Implementação e exposição dos endpoints `/events`, `/errors` e `/inspect` na API principal, integrados a um novo mecanismo de vigilância de containers (`docker_watcher.py`) e camada de persistência em memória (`storage.py`). A motivação técnica foi fornecer visibilidade em tempo real sobre o ciclo de vida, falhas e métricas operacionais dos containers monitorados, facilitando diagnósticos rápidos e auditoria operacional, com cobertura completa assegurada por novos testes automatizados (`app.py`).
-  * *Commit: `3c26ab7` | Autor: @krlsedu*
+* **Triagem de Alertas & IA:** Implementada uma reestruturação profunda no provedor de inteligência artificial e no motor de alertas, acompanhada da introdução do cache v2 e persistência aprimorada (`monitor/ai_provider.py`). A alteração foi motivada pela necessidade de otimizar o consumo de tokens, diminuir o tempo de resposta nas análises recorrentes e evitar processamento redundante de eventos similares. O impacto prático inclui um processamento de triagem mais veloz, redução nos custos operacionais com IA, maior confiabilidade no disparo de notificações e cobertura abrangente de testes automatizados dedicados ao fluxo.
+  * *Commit: `87fe60a` | Autor: @krlsedu*
 
 ## 🐛 Fixes
 *(Nenhuma alteração desta categoria nesta versão)*
 
 ## 🔧 Chore
-* **Documentação Interna de Sessão:** Atualização dos artefatos de memória e rastreamento de contexto operacional do projeto, registrando o histórico recente de modificações e alinhando os pontos de transição de tarefas (handoff) entre ciclos de desenvolvimento (`.ai-memory/handoff.md`).
-  * *Commit: `f944f64` | Autor: @krlsedu*
+*(Nenhuma alteração desta categoria nesta versão)*
