@@ -428,6 +428,7 @@ def start_background_services(
             get_monitored_count=watcher.get_monitored_count,
             get_recent_anomalies=anomaly_detector.get_recent_anomalies,
             get_hosts_status=watcher.get_hosts_status,
+            metrics=monitor_metrics,
         )
         stop_event = threading.Event()
 
@@ -435,7 +436,9 @@ def start_background_services(
             last_prune = time.monotonic()
             while not stop_event.wait(cfg.flush_interval_seconds):
                 try:
+                    t0 = time.monotonic()
                     storage.flush()
+                    monitor_metrics.record_flush_duration(time.monotonic() - t0)
                     if time.monotonic() - last_prune >= 86400:
                         storage.prune_old_data()
                         last_prune = time.monotonic()
@@ -456,6 +459,15 @@ def start_background_services(
                 bot.stop()
             except Exception as exc:
                 logger.error(f"Erro ao encerrar TelegramBot: {exc}")
+            try:
+                alert_engine.close()
+            except Exception as exc:
+                logger.error(f"Erro ao encerrar AlertEngine: {exc}")
+            if hasattr(ai_provider, "close"):
+                try:
+                    ai_provider.close()
+                except Exception as exc:
+                    logger.error(f"Erro ao encerrar AIProvider: {exc}")
             try:
                 storage.close()
             except Exception as exc:

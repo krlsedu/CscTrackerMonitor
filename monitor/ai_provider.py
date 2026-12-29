@@ -12,7 +12,12 @@ from monitor.i18n import is_english, normalize_language
 
 PROMPT_VERSION = "v2"
 CRITICAL_ANOMALY_TYPES = frozenset(
-    {"http_5xx_spike", "http_volume_drop_severe", "crash_loop"}
+    {
+        "http_5xx_spike",
+        "http_volume_drop_severe",
+        "http_volume_drop_severe_correlated",
+        "crash_loop",
+    }
 )
 
 _PY_FRAME_RE = re.compile(r'^\s*File\s+"([^"]+)",\s+line\s+\d+')
@@ -558,6 +563,13 @@ class CscTrackerAIProvider(AIProvider):
         self.auth_token = auth_token.strip()
         self.timeout_seconds = max(0.5, timeout_seconds)
         self.language = normalize_language(language)
+        self._session = requests.Session()
+
+    def close(self) -> None:
+        try:
+            self._session.close()
+        except Exception:
+            pass
 
     def _call_analyze(
         self,
@@ -582,7 +594,7 @@ class CscTrackerAIProvider(AIProvider):
             "task": task,
         }
         try:
-            resp = requests.post(
+            resp = self._session.post(
                 self.url,
                 json=payload,
                 headers=headers,

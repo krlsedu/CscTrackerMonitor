@@ -10,6 +10,7 @@ class MonitorMetrics:
     """Prometheus exporter metrics with bounded HTTP path cardinality per (app, service)."""
 
     HTTP_BUCKETS = (0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0)
+    FLUSH_BUCKETS = (0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0)
 
     def __init__(
         self,
@@ -70,9 +71,29 @@ class MonitorMetrics:
             ["host"],
             registry=self.registry,
         )
+        self.alerts_dropped_total = Counter(
+            "monitor_alerts_dropped_total",
+            "Total alerts dropped before or during Telegram delivery",
+            ["reason"],
+            registry=self.registry,
+        )
+        self.telegram_errors_total = Counter(
+            "monitor_telegram_errors_total",
+            "Total Telegram Bot API HTTP or network errors",
+            ["operation", "reason"],
+            registry=self.registry,
+        )
+        self.flush_duration_seconds = Histogram(
+            "monitor_flush_duration_seconds",
+            "SQLite WAL batch flush duration in seconds",
+            buckets=self.FLUSH_BUCKETS,
+            registry=self.registry,
+        )
 
     def _bound_path(self, app: str, service: str, raw_path: str, host: str = "VPS") -> str:
         norm = normalize_http_path(raw_path)
+        if norm == "/:probe":
+            return "/:probe"
         key = (host or "VPS", app, service)
         with self._path_lock:
             bucket = self._seen_paths.setdefault(key, set())
@@ -150,6 +171,19 @@ class MonitorMetrics:
 
     def set_host_up(self, host: str, is_up: bool) -> None:
         self.host_up.labels(host=host or "VPS").set(1.0 if is_up else 0.0)
+
+    def record_alert_dropped(self, reason: str) -> None:
+        self.alerts_dropped_total.labels(reason=(reason or "unknown").strip()).inc()
+
+    def record_telegram_error(self, operation: str, reason: str) -> None:
+        self.telegram_errors_total.labels(
+            operation=(operation or "unknown").strip(),
+            reason=(reason or "unknown").strip(),
+        ).inc()
+
+    def record_flush_duration(self, duration_seconds: float) -> None:
+        if duration_seconds is not None and duration_seconds >= 0:
+            self.flush_duration_seconds.observe(float(duration_seconds))
 
     def render_prometheus(self) -> bytes:
         return generate_latest(self.registry)

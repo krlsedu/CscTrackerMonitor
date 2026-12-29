@@ -157,7 +157,7 @@ class TestMultiHost(unittest.TestCase):
             finally:
                 storage.close()
 
-    @patch("monitor.alert_engine.requests.post")
+    @patch("monitor.alert_engine.requests.Session.post")
     def test_host_offline_and_recovered_alerts_and_telegram_reply_host_scope(self, mock_post):
         mock_post.return_value = MagicMock(status_code=200)
         with tempfile.TemporaryDirectory() as tmpdir:

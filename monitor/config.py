@@ -168,6 +168,8 @@ class MonitorConfig:
     anomaly_http_drop_severe_ratio: float = 0.05
     anomaly_http_drop_consecutive: int = 3
     anomaly_http_drop_severe_consecutive: int = 10
+    anomaly_http_drop_p05_margin: float = 0.10
+    anomaly_http_drop_recent_days: int = 3
 
     def __post_init__(self) -> None:
         self.language = normalize_language(self.language)
@@ -217,6 +219,10 @@ class MonitorConfig:
         self.anomaly_http_drop_severe_consecutive = max(
             1, int(self.anomaly_http_drop_severe_consecutive)
         )
+        self.anomaly_http_drop_p05_margin = min(
+            0.90, max(0.0, float(self.anomaly_http_drop_p05_margin))
+        )
+        self.anomaly_http_drop_recent_days = max(1, int(self.anomaly_http_drop_recent_days))
 
     @classmethod
     def from_env(cls, env_file: Optional[str] = None) -> "MonitorConfig":
@@ -409,6 +415,12 @@ class MonitorConfig:
             ),
             anomaly_http_drop_severe_consecutive=_get_int_env(
                 "ANOMALY_HTTP_DROP_SEVERE_CONSECUTIVE", 10, minimum=1
+            ),
+            anomaly_http_drop_p05_margin=_get_float_env(
+                "ANOMALY_HTTP_DROP_P05_MARGIN", 0.10, minimum=0.0
+            ),
+            anomaly_http_drop_recent_days=_get_int_env(
+                "ANOMALY_HTTP_DROP_RECENT_DAYS", 3, minimum=1
             ),
         )
 

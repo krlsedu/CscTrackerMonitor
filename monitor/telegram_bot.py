@@ -8,9 +8,15 @@ from typing import Callable, Optional, Tuple
 import requests
 
 from monitor.ai_provider import AIProvider
-from monitor.alert_engine import TELEGRAM_MAX_LEN, truncate_escaped_html
+from monitor.alert_engine import (
+    TELEGRAM_MAX_429_RETRIES,
+    TELEGRAM_MAX_LEN,
+    extract_telegram_retry_after,
+    truncate_escaped_html,
+)
 from monitor.config import MonitorConfig
 from monitor.i18n import is_english
+from monitor.metrics import MonitorMetrics
 from monitor.storage import MonitorStorage
 
 _FP_RE = re.compile(r"\bfp:([0-9a-fA-F]{6,32})\b")
@@ -53,6 +59,7 @@ class TelegramBot:
         get_monitored_count: Optional[Callable[[], int]] = None,
         get_recent_anomalies: Optional[Callable[[], list]] = None,
         get_hosts_status: Optional[Callable[[], list]] = None,
+        metrics: Optional[MonitorMetrics] = None,
     ):
         self.config = config
         self.storage = storage
@@ -60,10 +67,13 @@ class TelegramBot:
         self.get_monitored_count = get_monitored_count or (lambda: 0)
         self.get_recent_anomalies = get_recent_anomalies or (lambda: [])
         self.get_hosts_status = get_hosts_status or (lambda: [])
+        self.metrics = metrics
 
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._offset: Optional[int] = None
+        self._poll_session = requests.Session()
+        self._reply_session = requests.Session()
 
     @property
     def enabled(self) -> bool:
@@ -88,6 +98,11 @@ class TelegramBot:
         if self._thread is not None:
             self._thread.join(timeout=3.0)
             self._thread = None
+        for sess in (self._poll_session, self._reply_session):
+            try:
+                sess.close()
+            except Exception:
+                pass
 
     def _is_authorized(self, message: dict) -> bool:
         chat = message.get("chat") or {}
@@ -113,9 +128,19 @@ class TelegramBot:
             if self._offset is not None:
                 params["offset"] = self._offset
             try:
-                resp = requests.get(url, params=params, timeout=25)
+                resp = self._poll_session.get(url, params=params, timeout=25)
+                if resp.status_code == 429:
+                    delay = extract_telegram_retry_after(resp)
+                    _stderr(f"getUpdates retornou HTTP 429; aguardando {delay:.1f}s")
+                    if self.metrics is not None:
+                        self.metrics.record_telegram_error("get_updates", "http_429")
+                    self._stop_event.wait(delay)
+                    continue
                 if resp.status_code != 200:
                     _stderr(f"getUpdates retornou HTTP {resp.status_code}")
+                    if self.metrics is not None:
+                        err_reason = "http_5xx" if resp.status_code >= 500 else "http_4xx"
+                        self.metrics.record_telegram_error("get_updates", err_reason)
                     self._stop_event.wait(3.0)
                     continue
                 payload = resp.json()
@@ -129,6 +154,8 @@ class TelegramBot:
             except Exception as exc:
                 if not self._stop_event.is_set():
                     _stderr(f"Erro no polling Telegram: {exc}")
+                    if self.metrics is not None:
+                        self.metrics.record_telegram_error("get_updates", "exception")
                     self._stop_event.wait(3.0)
 
     def handle_incoming_message(self, message: dict) -> Optional[str]:
@@ -741,13 +768,35 @@ class TelegramBot:
         }
         if reply_to_message_id is not None:
             payload["reply_to_message_id"] = reply_to_message_id
-        try:
-            resp = requests.post(
-                f"https://api.telegram.org/bot{self.config.telegram_token}/sendMessage",
-                json=payload,
-                timeout=10,
-            )
-            if resp.status_code >= 400:
-                _stderr(f"Erro ao responder Telegram HTTP {resp.status_code}")
-        except Exception as exc:
-            _stderr(f"Falha ao enviar resposta Telegram: {exc}")
+        url = f"https://api.telegram.org/bot{self.config.telegram_token}/sendMessage"
+        max_attempts = 1 + TELEGRAM_MAX_429_RETRIES
+        for attempt in range(1, max_attempts + 1):
+            try:
+                resp = self._reply_session.post(url, json=payload, timeout=10)
+                if resp.status_code == 429:
+                    if attempt < max_attempts:
+                        delay = extract_telegram_retry_after(resp)
+                        _stderr(
+                            f"Resposta Telegram retornou HTTP 429; aguardando {delay:.1f}s "
+                            f"(tentativa {attempt}/{max_attempts})"
+                        )
+                        if self._stop_event.wait(delay):
+                            return
+                        continue
+                    _stderr(
+                        f"Erro ao responder Telegram HTTP 429 após {max_attempts} tentativas"
+                    )
+                    if self.metrics is not None:
+                        self.metrics.record_telegram_error("send_reply", "http_429")
+                    return
+                if resp.status_code >= 400:
+                    _stderr(f"Erro ao responder Telegram HTTP {resp.status_code}")
+                    if self.metrics is not None:
+                        err_reason = "http_5xx" if resp.status_code >= 500 else "http_4xx"
+                        self.metrics.record_telegram_error("send_reply", err_reason)
+                return
+            except Exception as exc:
+                _stderr(f"Falha ao enviar resposta Telegram: {exc}")
+                if self.metrics is not None:
+                    self.metrics.record_telegram_error("send_reply", "exception")
+                return

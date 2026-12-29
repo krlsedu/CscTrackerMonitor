@@ -9,6 +9,7 @@ import time
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from monitor.ai_provider import AIProvider, PROMPT_VERSION
 from monitor.config import MonitorConfig
@@ -18,6 +19,8 @@ from monitor.parser import sanitize_sensitive_data
 from monitor.storage import MonitorStorage
 
 TELEGRAM_MAX_LEN = 4096
+TELEGRAM_MAX_429_RETRIES = 2
+TELEGRAM_MAX_RETRY_AFTER_SECONDS = 30.0
 ANTI_LOOP_SERVICES = {
     "csctrackeria",
     "csctrackerai",
@@ -25,6 +28,29 @@ ANTI_LOOP_SERVICES = {
     "aiprocessor",
     "csctrackermonitor",
 }
+
+
+def extract_telegram_retry_after(resp) -> float:
+    """Extract Retry-After delay (seconds) from a Telegram HTTP 429 response."""
+    retry_val = None
+    try:
+        body = resp.json()
+        if isinstance(body, dict):
+            params = body.get("parameters")
+            if isinstance(params, dict) and params.get("retry_after") is not None:
+                retry_val = float(params["retry_after"])
+    except Exception:
+        pass
+    if retry_val is None:
+        try:
+            hdr = (resp.headers or {}).get("Retry-After")
+            if hdr is not None:
+                retry_val = float(str(hdr).strip())
+        except Exception:
+            pass
+    if retry_val is None or retry_val <= 0:
+        return 1.0
+    return min(TELEGRAM_MAX_RETRY_AFTER_SECONDS, max(1.0, retry_val))
 
 
 def _stderr(msg: str) -> None:
@@ -100,7 +126,17 @@ class AlertEngine:
         self._storm_notice_until: Dict[Tuple[str, str], float] = {}
         self._noise_sent_mono: deque = deque()
         self._dispatch_semaphore = threading.Semaphore(6)
+        self._session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=4, pool_maxsize=10)
+        self._session.mount("https://", adapter)
+        self._session.mount("http://", adapter)
         self.hydrate_seen_fingerprints()
+
+    def close(self) -> None:
+        try:
+            self._session.close()
+        except Exception:
+            pass
 
     def set_recent_anomalies_provider(
         self, provider: Optional[Callable[[], List[dict]]]
@@ -552,23 +588,50 @@ class AlertEngine:
         if not self.config.telegram_token or not target_chat_id:
             return False
         url = f"https://api.telegram.org/bot{self.config.telegram_token}/sendMessage"
-        try:
-            resp = requests.post(
-                url,
-                json={
-                    "chat_id": target_chat_id,
-                    "text": text,
-                    "parse_mode": "HTML",
-                },
-                timeout=10,
-            )
-            if resp.status_code >= 400:
-                _stderr(f"Telegram retornou HTTP {resp.status_code}: {resp.text[:200]}")
+        payload = {
+            "chat_id": target_chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+        }
+        max_attempts = 1 + TELEGRAM_MAX_429_RETRIES
+        for attempt in range(1, max_attempts + 1):
+            try:
+                resp = self._session.post(url, json=payload, timeout=10)
+                if resp.status_code == 429:
+                    if attempt < max_attempts:
+                        delay = extract_telegram_retry_after(resp)
+                        _stderr(
+                            f"Telegram retornou HTTP 429; aguardando {delay:.1f}s "
+                            f"(tentativa {attempt}/{max_attempts})"
+                        )
+                        time.sleep(delay)
+                        continue
+                    _stderr(
+                        f"Telegram retornou HTTP 429 após {max_attempts} tentativas: "
+                        f"{str(getattr(resp, 'text', ''))[:200]}"
+                    )
+                    if self.metrics is not None:
+                        self.metrics.record_telegram_error("send_alert", "http_429")
+                        self.metrics.record_alert_dropped("telegram_error")
+                    return False
+                if resp.status_code >= 400:
+                    _stderr(
+                        f"Telegram retornou HTTP {resp.status_code}: "
+                        f"{str(getattr(resp, 'text', ''))[:200]}"
+                    )
+                    if self.metrics is not None:
+                        err_reason = "http_5xx" if resp.status_code >= 500 else "http_4xx"
+                        self.metrics.record_telegram_error("send_alert", err_reason)
+                        self.metrics.record_alert_dropped("telegram_error")
+                    return False
+                return True
+            except Exception as exc:
+                _stderr(f"Falha ao enviar alerta para o Telegram: {exc}")
+                if self.metrics is not None:
+                    self.metrics.record_telegram_error("send_alert", "exception")
+                    self.metrics.record_alert_dropped("telegram_error")
                 return False
-            return True
-        except Exception as exc:
-            _stderr(f"Falha ao enviar alerta para o Telegram: {exc}")
-            return False
+        return False
 
     def _dispatch(
         self,
@@ -653,6 +716,8 @@ class AlertEngine:
             return True
         if not self._dispatch_semaphore.acquire(blocking=False):
             _stderr(f"Fila de envio cheia; alerta descartado ({thread_name})")
+            if self.metrics is not None:
+                self.metrics.record_alert_dropped("queue_full")
             return False
 
         def _worker():
@@ -673,6 +738,8 @@ class AlertEngine:
         except Exception as exc:
             self._dispatch_semaphore.release()
             _stderr(f"Falha ao iniciar thread de alerta ({thread_name}): {exc}")
+            if self.metrics is not None:
+                self.metrics.record_alert_dropped("thread_error")
             return False
 
     def handle_alert(

@@ -709,14 +709,17 @@ class AnomalyDetector:
                     now_utc=now,
                     window_minutes=win_min,
                     baseline_days=self.config.anomaly_baseline_days,
+                    recent_days=self.config.anomaly_http_drop_recent_days,
                 )
                 seen_drop_keys = set()
+                host_drop_candidates: Dict[str, List[dict]] = {}
                 if drop_base_mins >= max(30, win_min):
                     drop_floor = float(self.config.anomaly_http_drop_baseline_floor)
                     drop_ratio = self.config.anomaly_http_drop_ratio
                     drop_sev_ratio = self.config.anomaly_http_drop_severe_ratio
                     drop_consec = max(1, self.config.anomaly_http_drop_consecutive)
                     drop_sev_consec = max(1, self.config.anomaly_http_drop_severe_consecutive)
+                    p05_margin = self.config.anomaly_http_drop_p05_margin
                     for dr in drop_rows:
                         h_name = str(dr.get("host_name") or default_host)
                         app = dr["app_name"]
@@ -741,8 +744,10 @@ class AnomalyDetector:
                             self._http_vol_drop_severe_streaks.pop(s_key, None)
                             continue
 
-                        is_drop = rec_reqs <= (base_reqs * drop_ratio) and rec_reqs <= p05_reqs
-                        is_severe_drop = rec_reqs <= (base_reqs * drop_sev_ratio)
+                        p05_strict_limit = p05_reqs * (1.0 - p05_margin)
+                        below_p05 = rec_reqs == 0 or rec_reqs < p05_strict_limit
+                        is_drop = rec_reqs <= (base_reqs * drop_ratio) and below_p05
+                        is_severe_drop = rec_reqs <= (base_reqs * drop_sev_ratio) and below_p05
 
                         if is_drop:
                             d_streak = self._http_vol_drop_streaks.get(s_key, 0) + 1
@@ -764,53 +769,146 @@ class AnomalyDetector:
                             day_label = "fim de semana" if dr.get("is_weekend") else "dia útil"
                         drop_pct = max(0.0, (1.0 - (rec_reqs / base_reqs)) * 100.0)
                         if d_sev_streak >= drop_sev_consec:
+                            host_drop_candidates.setdefault(h_name, []).append(
+                                {
+                                    "is_severe": True,
+                                    "app": app,
+                                    "svc": svc,
+                                    "cname": cname,
+                                    "streak": d_sev_streak,
+                                    "day_label": day_label,
+                                    "rec_reqs": rec_reqs,
+                                    "base_reqs": base_reqs,
+                                    "p05_reqs": p05_reqs,
+                                    "drop_pct": drop_pct,
+                                }
+                            )
+                        elif d_streak >= drop_consec:
+                            host_drop_candidates.setdefault(h_name, []).append(
+                                {
+                                    "is_severe": False,
+                                    "app": app,
+                                    "svc": svc,
+                                    "cname": cname,
+                                    "streak": d_streak,
+                                    "day_label": day_label,
+                                    "rec_reqs": rec_reqs,
+                                    "base_reqs": base_reqs,
+                                    "p05_reqs": p05_reqs,
+                                    "drop_pct": drop_pct,
+                                }
+                            )
+
+                for h_name, cands in host_drop_candidates.items():
+                    if len(cands) == 1:
+                        c = cands[0]
+                        if c["is_severe"]:
                             summary = (
-                                f"Severe HTTP traffic drop ({d_sev_streak} cycles, {day_label}) in {win_min}m: "
-                                f"current={rec_reqs} reqs (-{drop_pct:.0f}%) | baseline={base_reqs:.1f}, "
-                                f"p05={p05_reqs:.0f}"
+                                f"Severe HTTP traffic drop ({c['streak']} cycles, {c['day_label']}) in {win_min}m: "
+                                f"current={c['rec_reqs']} reqs (-{c['drop_pct']:.0f}%) | baseline={c['base_reqs']:.1f}, "
+                                f"p05={c['p05_reqs']:.0f}"
                                 if en
-                                else f"Queda severa de tráfego HTTP ({d_sev_streak} ciclos, {day_label}) em {win_min}m: "
-                                f"atual={rec_reqs} reqs (-{drop_pct:.0f}%) | baseline={base_reqs:.1f}, "
-                                f"p05={p05_reqs:.0f}"
+                                else f"Queda severa de tráfego HTTP ({c['streak']} ciclos, {c['day_label']}) em {win_min}m: "
+                                f"atual={c['rec_reqs']} reqs (-{c['drop_pct']:.0f}%) | baseline={c['base_reqs']:.1f}, "
+                                f"p05={c['p05_reqs']:.0f}"
                             )
                             rec = self._emit_anomaly(
-                                app_name=app,
-                                service_name=svc,
+                                app_name=c["app"],
+                                service_name=c["svc"],
                                 anomaly_type="http_volume_drop_severe",
                                 title="🚨 SEVERE HTTP DROP [volume]" if en else "🚨 QUEDA SEVERA HTTP [volume]",
                                 summary_text=summary,
                                 level="ERROR",
                                 now_utc=now,
                                 now_mono=mono,
-                                container_name=cname,
+                                container_name=c["cname"],
                                 host_name=h_name,
                             )
-                            if rec is not None:
-                                emitted.append(rec)
-                        elif d_streak >= drop_consec:
+                        else:
                             summary = (
-                                f"HTTP volume drop ({d_streak} cycles, {day_label}) in {win_min}m: "
-                                f"current={rec_reqs} reqs (-{drop_pct:.0f}%) | baseline={base_reqs:.1f}, "
-                                f"p05={p05_reqs:.0f}"
+                                f"HTTP volume drop ({c['streak']} cycles, {c['day_label']}) in {win_min}m: "
+                                f"current={c['rec_reqs']} reqs (-{c['drop_pct']:.0f}%) | baseline={c['base_reqs']:.1f}, "
+                                f"p05={c['p05_reqs']:.0f}"
                                 if en
-                                else f"Queda de volume HTTP ({d_streak} ciclos, {day_label}) em {win_min}m: "
-                                f"atual={rec_reqs} reqs (-{drop_pct:.0f}%) | baseline={base_reqs:.1f}, "
-                                f"p05={p05_reqs:.0f}"
+                                else f"Queda de volume HTTP ({c['streak']} ciclos, {c['day_label']}) em {win_min}m: "
+                                f"atual={c['rec_reqs']} reqs (-{c['drop_pct']:.0f}%) | baseline={c['base_reqs']:.1f}, "
+                                f"p05={c['p05_reqs']:.0f}"
                             )
                             rec = self._emit_anomaly(
-                                app_name=app,
-                                service_name=svc,
+                                app_name=c["app"],
+                                service_name=c["svc"],
                                 anomaly_type="http_volume_drop",
                                 title="📉 HTTP VOLUME DROP" if en else "📉 QUEDA DE VOLUME HTTP",
                                 summary_text=summary,
                                 level="WARNING",
                                 now_utc=now,
                                 now_mono=mono,
-                                container_name=cname,
+                                container_name=c["cname"],
                                 host_name=h_name,
                             )
-                            if rec is not None:
-                                emitted.append(rec)
+                        if rec is not None:
+                            emitted.append(rec)
+                    else:
+                        any_severe = any(c["is_severe"] for c in cands)
+                        ordered = sorted(
+                            cands,
+                            key=lambda c: (not c["is_severe"], -c["drop_pct"], c["svc"]),
+                        )
+                        day_label = ordered[0]["day_label"]
+                        svc_items = ", ".join(
+                            f"{c['svc']}={c['rec_reqs']}/{c['base_reqs']:.0f} (-{c['drop_pct']:.0f}%)"
+                            for c in ordered[:8]
+                        )
+                        if len(ordered) > 8:
+                            svc_items += f" (+{len(ordered) - 8})"
+                        if any_severe:
+                            summary = (
+                                f"Correlated severe HTTP traffic drop across {len(ordered)} services "
+                                f"({day_label}, {win_min}m): {svc_items}"
+                                if en
+                                else f"Queda severa correlacionada de tráfego HTTP em {len(ordered)} serviços "
+                                f"({day_label}, {win_min}m): {svc_items}"
+                            )
+                            rec = self._emit_anomaly(
+                                app_name="DockerHost",
+                                service_name=h_name,
+                                anomaly_type="http_volume_drop_severe_correlated",
+                                title=(
+                                    "🚨 CORRELATED SEVERE HTTP DROP [host]"
+                                    if en
+                                    else "🚨 QUEDA SEVERA CORRELACIONADA HTTP [host]"
+                                ),
+                                summary_text=summary,
+                                level="ERROR",
+                                now_utc=now,
+                                now_mono=mono,
+                                host_name=h_name,
+                            )
+                        else:
+                            summary = (
+                                f"Correlated HTTP volume drop across {len(ordered)} services "
+                                f"({day_label}, {win_min}m): {svc_items}"
+                                if en
+                                else f"Queda correlacionada de volume HTTP em {len(ordered)} serviços "
+                                f"({day_label}, {win_min}m): {svc_items}"
+                            )
+                            rec = self._emit_anomaly(
+                                app_name="DockerHost",
+                                service_name=h_name,
+                                anomaly_type="http_volume_drop_correlated",
+                                title=(
+                                    "📉 CORRELATED HTTP DROP [host]"
+                                    if en
+                                    else "📉 QUEDA CORRELACIONADA HTTP [host]"
+                                ),
+                                summary_text=summary,
+                                level="WARNING",
+                                now_utc=now,
+                                now_mono=mono,
+                                host_name=h_name,
+                            )
+                        if rec is not None:
+                            emitted.append(rec)
 
                 for k in list(self._http_vol_drop_streaks.keys()):
                     if k not in seen_drop_keys:

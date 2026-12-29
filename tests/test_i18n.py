@@ -136,7 +136,7 @@ class TestI18nSupport(unittest.TestCase):
                 self.assertIsInstance(provider, CscTrackerAIProvider)
                 self.assertEqual(provider.language, "en")
 
-                with patch("monitor.ai_provider.requests.post") as mock_post:
+                with patch("monitor.ai_provider.requests.Session.post") as mock_post:
                     mock_resp = MagicMock()
                     mock_resp.status_code = 200
                     mock_resp.json.return_value = {"response": "Check database pool."}

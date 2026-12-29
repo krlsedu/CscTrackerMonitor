@@ -90,7 +90,7 @@ class TestDockerWatcher(unittest.TestCase):
             "auth-java",
         )
 
-    @patch("monitor.alert_engine.requests.post")
+    @patch("monitor.alert_engine.requests.Session.post")
     def test_backfill_before_boot_updates_sqlite_only_and_post_boot_alerts(self, mock_post):
         mock_post.return_value = MagicMock(status_code=200)
         cfg = MonitorConfig(
@@ -173,7 +173,7 @@ class TestDockerWatcher(unittest.TestCase):
         self.assertEqual(mock_post.call_count, 1)
         self.assertIn("New Redis down", mock_post.call_args.kwargs["json"]["text"])
 
-    @patch("monitor.alert_engine.requests.post")
+    @patch("monitor.alert_engine.requests.Session.post")
     def test_docker_events_critical_vs_normal(self, mock_post):
         mock_post.return_value = MagicMock(status_code=200)
         self.assertTrue(is_critical_docker_event("oom", {})[0])
@@ -227,8 +227,8 @@ class TestDockerWatcher(unittest.TestCase):
         self.assertIn("OOMKilled", sent)
         self.assertIn("| svc:bff", sent)
 
-    @patch("monitor.telegram_bot.requests.get")
-    @patch("monitor.alert_engine.requests.post")
+    @patch("monitor.telegram_bot.requests.Session.get")
+    @patch("monitor.alert_engine.requests.Session.post")
     def test_without_telegram_token_collects_stats_and_metrics_without_alerts(
         self, mock_post, mock_get
     ):

@@ -135,7 +135,7 @@ class TestAITriageImprovements(unittest.TestCase):
         self.assertEqual(resolve_ai_routing(level="CRITICAL", anomaly_type="crash_loop"), ("flash", "low"))
 
         provider_pt = CscTrackerAIProvider("http://ai.local/analyze", language="pt-BR")
-        with patch("monitor.ai_provider.requests.post") as mock_post:
+        with patch("monitor.ai_provider.requests.Session.post") as mock_post:
             mock_post.return_value = MagicMock(
                 status_code=200,
                 json=lambda: {
@@ -340,7 +340,7 @@ class TestAITriageImprovements(unittest.TestCase):
                 engine = AlertEngine(cfg, migrated, ai_mock, async_dispatch=False)
                 now = datetime(2026, 12, 29, 15, 0, 0, tzinfo=timezone.utc)
 
-                with patch("monitor.alert_engine.requests.post") as mock_post:
+                with patch("monitor.alert_engine.requests.Session.post") as mock_post:
                     mock_post.return_value = MagicMock(status_code=200)
                     # 1st occurrence MUST NOT trigger first_seen_noise because fp:yahoo01 was preserved!
                     migrated.record_error("fp:yahoo01", "InvestApp", "ERROR", now, "KeyError: 'id'", service_name="invest", host_name="VPS")
@@ -375,7 +375,7 @@ class TestAITriageImprovements(unittest.TestCase):
                 # Bumping prompt_version triggers lazy re-evaluation again on next alert
                 ai_mock.prompt_version = "v3"
                 ai_mock.triage_error.return_value = "O que é: v3\nCausa: v3\nPróximo passo: v3"
-                with patch("monitor.alert_engine.requests.post") as mock_post:
+                with patch("monitor.alert_engine.requests.Session.post") as mock_post:
                     mock_post.return_value = MagicMock(status_code=200)
                     engine.handle_alert(
                         "InvestApp", "invest-1", "fp:yahoo01", "ERROR", "KeyError: 'id'",
@@ -393,7 +393,7 @@ class TestAITriageImprovements(unittest.TestCase):
     def test_legacy_custom_ai_provider_subclass_remains_compatible(self):
         legacy_provider = _LegacyCustomAIProvider()
         engine = AlertEngine(self.config, self.storage, legacy_provider, async_dispatch=False)
-        with patch("monitor.alert_engine.requests.post") as mock_post:
+        with patch("monitor.alert_engine.requests.Session.post") as mock_post:
             mock_post.return_value = MagicMock(status_code=200)
             sent = engine.handle_alert(
                 "CustomApp",

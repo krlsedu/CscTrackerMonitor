@@ -5,6 +5,7 @@ import sqlite3
 import threading
 from typing import Dict, List, Optional, Set, Tuple, Union
 
+from monitor.migrations import run_migrations, table_columns
 from monitor.parser import HttpMetric
 
 
@@ -92,282 +93,7 @@ class MonitorStorage:
 
     @staticmethod
     def _table_columns(cur: sqlite3.Cursor, table: str) -> Set[str]:
-        rows = cur.execute(f"PRAGMA table_info({table})").fetchall()
-        return {row[1] for row in rows}
-
-    def _migrate_add_service_name(self, cur: sqlite3.Cursor) -> None:
-        if "service_name" not in self._table_columns(cur, "container_checkpoints"):
-            cur.execute(
-                "ALTER TABLE container_checkpoints ADD COLUMN service_name TEXT NOT NULL DEFAULT ''"
-            )
-            cur.execute(
-                "UPDATE container_checkpoints SET service_name = app_name WHERE service_name = ''"
-            )
-
-        if "service_name" not in self._table_columns(cur, "docker_events"):
-            cur.execute(
-                "ALTER TABLE docker_events ADD COLUMN service_name TEXT NOT NULL DEFAULT ''"
-            )
-            cur.execute(
-                "UPDATE docker_events SET service_name = app_name WHERE service_name = ''"
-            )
-
-        if "service_name" not in self._table_columns(cur, "error_fingerprints"):
-            cur.executescript(
-                """
-                CREATE TABLE error_fingerprints_new (
-                    fingerprint TEXT NOT NULL,
-                    app_name TEXT NOT NULL,
-                    service_name TEXT NOT NULL DEFAULT '',
-                    level TEXT NOT NULL,
-                    first_seen TEXT NOT NULL,
-                    last_seen TEXT NOT NULL,
-                    count INTEGER NOT NULL,
-                    last_sample TEXT NOT NULL,
-                    ai_summary TEXT,
-                    PRIMARY KEY(fingerprint, app_name, service_name)
-                );
-                INSERT INTO error_fingerprints_new
-                    (fingerprint, app_name, service_name, level, first_seen, last_seen, count, last_sample, ai_summary)
-                SELECT fingerprint, app_name, app_name, level, first_seen, last_seen, count, last_sample, ai_summary
-                FROM error_fingerprints;
-                DROP TABLE error_fingerprints;
-                ALTER TABLE error_fingerprints_new RENAME TO error_fingerprints;
-                """
-            )
-
-        if "service_name" not in self._table_columns(cur, "log_stats_buckets"):
-            cur.executescript(
-                """
-                CREATE TABLE log_stats_buckets_new (
-                    bucket_ts TEXT NOT NULL,
-                    app_name TEXT NOT NULL,
-                    service_name TEXT NOT NULL DEFAULT '',
-                    container_name TEXT NOT NULL,
-                    level TEXT NOT NULL,
-                    count INTEGER NOT NULL,
-                    PRIMARY KEY(bucket_ts, app_name, service_name, container_name, level)
-                );
-                INSERT INTO log_stats_buckets_new
-                    (bucket_ts, app_name, service_name, container_name, level, count)
-                SELECT bucket_ts, app_name, app_name, container_name, level, count
-                FROM log_stats_buckets;
-                DROP TABLE log_stats_buckets;
-                ALTER TABLE log_stats_buckets_new RENAME TO log_stats_buckets;
-                """
-            )
-
-        if "service_name" not in self._table_columns(cur, "http_endpoint_stats"):
-            cur.executescript(
-                """
-                CREATE TABLE http_endpoint_stats_new (
-                    bucket_ts TEXT NOT NULL,
-                    app_name TEXT NOT NULL,
-                    service_name TEXT NOT NULL DEFAULT '',
-                    method TEXT NOT NULL,
-                    path TEXT NOT NULL,
-                    status_class TEXT NOT NULL,
-                    count INTEGER NOT NULL,
-                    duration_sum REAL NOT NULL,
-                    duration_max REAL NOT NULL,
-                    PRIMARY KEY(bucket_ts, app_name, service_name, method, path, status_class)
-                );
-                INSERT INTO http_endpoint_stats_new
-                    (bucket_ts, app_name, service_name, method, path, status_class, count, duration_sum, duration_max)
-                SELECT bucket_ts, app_name, app_name, method, path, status_class, count, duration_sum, duration_max
-                FROM http_endpoint_stats;
-                DROP TABLE http_endpoint_stats;
-                ALTER TABLE http_endpoint_stats_new RENAME TO http_endpoint_stats;
-                """
-            )
-
-    def _migrate_add_status_code(self, cur: sqlite3.Cursor) -> None:
-        if "status_code" not in self._table_columns(cur, "http_endpoint_stats"):
-            cur.executescript(
-                """
-                CREATE TABLE http_endpoint_stats_new (
-                    bucket_ts TEXT NOT NULL,
-                    app_name TEXT NOT NULL,
-                    service_name TEXT NOT NULL DEFAULT '',
-                    method TEXT NOT NULL,
-                    path TEXT NOT NULL,
-                    status_class TEXT NOT NULL,
-                    status_code INTEGER NOT NULL DEFAULT 0,
-                    count INTEGER NOT NULL,
-                    duration_sum REAL NOT NULL,
-                    duration_max REAL NOT NULL,
-                    PRIMARY KEY(bucket_ts, app_name, service_name, method, path, status_class, status_code)
-                );
-                INSERT INTO http_endpoint_stats_new
-                    (bucket_ts, app_name, service_name, method, path, status_class, status_code, count, duration_sum, duration_max)
-                SELECT bucket_ts, app_name, service_name, method, path, status_class, 0, count, duration_sum, duration_max
-                FROM http_endpoint_stats;
-                DROP TABLE http_endpoint_stats;
-                ALTER TABLE http_endpoint_stats_new RENAME TO http_endpoint_stats;
-                """
-            )
-
-    def _migrate_add_host_name(self, cur: sqlite3.Cursor) -> None:
-        host = self.default_host
-
-        if "host_name" not in self._table_columns(cur, "rules"):
-            cur.executescript(
-                """
-                CREATE TABLE rules_new (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    scope TEXT NOT NULL,
-                    host_name TEXT NOT NULL DEFAULT '*',
-                    service_name TEXT NOT NULL,
-                    fingerprint TEXT NOT NULL,
-                    action TEXT NOT NULL,
-                    threshold INTEGER,
-                    window_minutes INTEGER,
-                    cooldown_minutes INTEGER,
-                    expires_at TEXT,
-                    reason TEXT,
-                    updated_at TEXT NOT NULL,
-                    UNIQUE(scope, host_name, service_name, fingerprint)
-                );
-                INSERT INTO rules_new
-                    (id, scope, host_name, service_name, fingerprint, action, threshold,
-                     window_minutes, cooldown_minutes, expires_at, reason, updated_at)
-                SELECT id, scope, '*', service_name, fingerprint, action, threshold,
-                       window_minutes, cooldown_minutes, expires_at, reason, updated_at
-                FROM rules;
-                DROP TABLE rules;
-                ALTER TABLE rules_new RENAME TO rules;
-                """
-            )
-
-        if "host_name" not in self._table_columns(cur, "container_checkpoints"):
-            cur.execute(
-                """
-                CREATE TABLE container_checkpoints_new (
-                    host_name TEXT NOT NULL DEFAULT '',
-                    container_id TEXT NOT NULL,
-                    container_name TEXT NOT NULL,
-                    app_name TEXT NOT NULL,
-                    service_name TEXT NOT NULL DEFAULT '',
-                    last_ts_ns INTEGER NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    PRIMARY KEY(host_name, container_id)
-                )
-                """
-            )
-            cur.execute(
-                """
-                INSERT INTO container_checkpoints_new
-                    (host_name, container_id, container_name, app_name, service_name, last_ts_ns, updated_at)
-                SELECT ?, container_id, container_name, app_name, service_name, last_ts_ns, updated_at
-                FROM container_checkpoints
-                """,
-                (host,),
-            )
-            cur.execute("DROP TABLE container_checkpoints")
-            cur.execute("ALTER TABLE container_checkpoints_new RENAME TO container_checkpoints")
-
-        if "host_name" not in self._table_columns(cur, "error_fingerprints"):
-            cur.execute(
-                """
-                CREATE TABLE error_fingerprints_new (
-                    fingerprint TEXT NOT NULL,
-                    host_name TEXT NOT NULL DEFAULT '',
-                    app_name TEXT NOT NULL,
-                    service_name TEXT NOT NULL DEFAULT '',
-                    level TEXT NOT NULL,
-                    first_seen TEXT NOT NULL,
-                    last_seen TEXT NOT NULL,
-                    count INTEGER NOT NULL,
-                    last_sample TEXT NOT NULL,
-                    ai_summary TEXT,
-                    PRIMARY KEY(fingerprint, host_name, app_name, service_name)
-                )
-                """
-            )
-            cur.execute(
-                """
-                INSERT INTO error_fingerprints_new
-                    (fingerprint, host_name, app_name, service_name, level, first_seen, last_seen, count, last_sample, ai_summary)
-                SELECT fingerprint, ?, app_name, service_name, level, first_seen, last_seen, count, last_sample, ai_summary
-                FROM error_fingerprints
-                """,
-                (host,),
-            )
-            cur.execute("DROP TABLE error_fingerprints")
-            cur.execute("ALTER TABLE error_fingerprints_new RENAME TO error_fingerprints")
-
-        if "host_name" not in self._table_columns(cur, "log_stats_buckets"):
-            cur.execute(
-                """
-                CREATE TABLE log_stats_buckets_new (
-                    bucket_ts TEXT NOT NULL,
-                    host_name TEXT NOT NULL DEFAULT '',
-                    app_name TEXT NOT NULL,
-                    service_name TEXT NOT NULL DEFAULT '',
-                    container_name TEXT NOT NULL,
-                    level TEXT NOT NULL,
-                    count INTEGER NOT NULL,
-                    PRIMARY KEY(bucket_ts, host_name, app_name, service_name, container_name, level)
-                )
-                """
-            )
-            cur.execute(
-                """
-                INSERT INTO log_stats_buckets_new
-                    (bucket_ts, host_name, app_name, service_name, container_name, level, count)
-                SELECT bucket_ts, ?, app_name, service_name, container_name, level, count
-                FROM log_stats_buckets
-                """,
-                (host,),
-            )
-            cur.execute("DROP TABLE log_stats_buckets")
-            cur.execute("ALTER TABLE log_stats_buckets_new RENAME TO log_stats_buckets")
-
-        if "host_name" not in self._table_columns(cur, "http_endpoint_stats"):
-            cur.execute(
-                """
-                CREATE TABLE http_endpoint_stats_new (
-                    bucket_ts TEXT NOT NULL,
-                    host_name TEXT NOT NULL DEFAULT '',
-                    app_name TEXT NOT NULL,
-                    service_name TEXT NOT NULL DEFAULT '',
-                    method TEXT NOT NULL,
-                    path TEXT NOT NULL,
-                    status_class TEXT NOT NULL,
-                    status_code INTEGER NOT NULL DEFAULT 0,
-                    count INTEGER NOT NULL,
-                    duration_sum REAL NOT NULL,
-                    duration_max REAL NOT NULL,
-                    PRIMARY KEY(bucket_ts, host_name, app_name, service_name, method, path, status_class, status_code)
-                )
-                """
-            )
-            cur.execute(
-                """
-                INSERT INTO http_endpoint_stats_new
-                    (bucket_ts, host_name, app_name, service_name, method, path, status_class, status_code, count, duration_sum, duration_max)
-                SELECT bucket_ts, ?, app_name, service_name, method, path, status_class, status_code, count, duration_sum, duration_max
-                FROM http_endpoint_stats
-                """,
-                (host,),
-            )
-            cur.execute("DROP TABLE http_endpoint_stats")
-            cur.execute("ALTER TABLE http_endpoint_stats_new RENAME TO http_endpoint_stats")
-
-        if "host_name" not in self._table_columns(cur, "docker_events"):
-            cur.execute(
-                "ALTER TABLE docker_events ADD COLUMN host_name TEXT NOT NULL DEFAULT ''"
-            )
-            cur.execute(
-                "UPDATE docker_events SET host_name = ? WHERE host_name = ''",
-                (host,),
-            )
-
-    def _migrate_add_ai_prompt_version(self, cur: sqlite3.Cursor) -> None:
-        if "ai_prompt_version" not in self._table_columns(cur, "error_fingerprints"):
-            cur.execute(
-                "ALTER TABLE error_fingerprints ADD COLUMN ai_prompt_version TEXT"
-            )
+        return table_columns(cur, table)
 
     def _init_schema(self) -> None:
         with self._db_lock:
@@ -468,10 +194,7 @@ class MonitorStorage:
                 );
                 """
             )
-            self._migrate_add_service_name(cur)
-            self._migrate_add_status_code(cur)
-            self._migrate_add_host_name(cur)
-            self._migrate_add_ai_prompt_version(cur)
+            run_migrations(cur, self.default_host)
             cur.executescript(
                 """
                 CREATE INDEX IF NOT EXISTS idx_log_buckets_ts ON log_stats_buckets(bucket_ts);
@@ -2225,8 +1948,9 @@ class MonitorStorage:
         now_utc: datetime,
         window_minutes: int = 5,
         baseline_days: int = 14,
+        recent_days: int = 3,
     ) -> Tuple[int, List[dict]]:
-        """Return matching-hour and day-type (weekday vs weekend) HTTP request baselines with p05."""
+        """Return matching-hour and day-type (weekday vs weekend) HTTP request baselines with p05 and adaptive recent window."""
         now_min, now_iso, recent_cutoff, hist_start, hist_end, (h1, h2, h3), win_sec = (
             self._window_bounds(now_utc, window_minutes, baseline_days)
         )
@@ -2237,6 +1961,14 @@ class MonitorStorage:
             else "strftime('%w', bucket_ts) NOT IN ('0', '6')"
         )
         params = (hist_start, hist_end, h1, h2, h3)
+
+        eff_recent_days = max(1, int(recent_days))
+        use_recent = eff_recent_days < baseline_days
+        recent_start = max(
+            hist_start,
+            (now_min - timedelta(days=eff_recent_days)).strftime("%Y-%m-%dT%H:%M:00Z"),
+        )
+        recent_params = (recent_start, hist_end, h1, h2, h3)
 
         with self._db_lock:
             mins_row = self._conn.execute(
@@ -2256,6 +1988,46 @@ class MonitorStorage:
                 params + params,
             ).fetchone()
             baseline_daytype_minutes = int(mins_row["mins"] or 0) if mins_row is not None else 0
+
+            recent_daytype_minutes = 0
+            recent_hist_map: Dict[Tuple[str, str, str], int] = {}
+            if use_recent and recent_start <= hist_end:
+                rec_mins_row = self._conn.execute(
+                    f"""
+                    SELECT COUNT(*) AS mins FROM (
+                        SELECT bucket_ts FROM log_stats_buckets
+                        WHERE bucket_ts >= ? AND bucket_ts <= ?
+                          AND substr(bucket_ts, 12, 2) IN (?, ?, ?)
+                          AND {day_filter}
+                        UNION
+                        SELECT bucket_ts FROM http_endpoint_stats
+                        WHERE bucket_ts >= ? AND bucket_ts <= ?
+                          AND substr(bucket_ts, 12, 2) IN (?, ?, ?)
+                          AND {day_filter}
+                    )
+                    """,
+                    recent_params + recent_params,
+                ).fetchone()
+                recent_daytype_minutes = (
+                    int(rec_mins_row["mins"] or 0) if rec_mins_row is not None else 0
+                )
+                if recent_daytype_minutes >= max(30, window_minutes):
+                    rec_hist_rows = self._conn.execute(
+                        f"""
+                        SELECT host_name, app_name, service_name,
+                               SUM(count) AS hist_reqs
+                        FROM http_endpoint_stats
+                        WHERE bucket_ts >= ? AND bucket_ts <= ?
+                          AND substr(bucket_ts, 12, 2) IN (?, ?, ?)
+                          AND {day_filter}
+                        GROUP BY host_name, app_name, service_name
+                        """,
+                        recent_params,
+                    ).fetchall()
+                    recent_hist_map = {
+                        (r["host_name"], r["app_name"], r["service_name"]): int(r["hist_reqs"] or 0)
+                        for r in rec_hist_rows
+                    }
 
             win_cnt_row = self._conn.execute(
                 f"""
@@ -2327,15 +2099,26 @@ class MonitorStorage:
             for r in recent_rows
         }
 
+        has_recent_baseline = use_recent and recent_daytype_minutes >= max(30, window_minutes)
         results = []
         for hr in hist_rows:
             k = (hr["host_name"], hr["app_name"], hr["service_name"])
             hist_reqs = int(hr["hist_reqs"] or 0)
-            baseline_reqs = (
+            full_baseline_reqs = (
                 (hist_reqs / baseline_daytype_minutes) * window_minutes
                 if baseline_daytype_minutes > 0
                 else 0.0
             )
+            if has_recent_baseline:
+                rec_hist = recent_hist_map.get(k, 0)
+                recent_baseline_reqs: Optional[float] = (
+                    rec_hist / recent_daytype_minutes
+                ) * window_minutes
+                effective_baseline = min(full_baseline_reqs, recent_baseline_reqs)
+            else:
+                recent_baseline_reqs = None
+                effective_baseline = full_baseline_reqs
+
             observed_vals = win_vals_map.get(k, [])
             if total_active_windows > 0:
                 zero_windows = max(0, total_active_windows - len(observed_vals))
@@ -2349,7 +2132,9 @@ class MonitorStorage:
                     "app_name": hr["app_name"],
                     "service_name": hr["service_name"],
                     "recent_reqs": recent_map.get(k, 0),
-                    "baseline_reqs": baseline_reqs,
+                    "baseline_reqs": effective_baseline,
+                    "baseline_full_reqs": full_baseline_reqs,
+                    "baseline_recent_reqs": recent_baseline_reqs,
                     "p05_reqs": p05_reqs,
                     "is_weekend": is_weekend,
                 }

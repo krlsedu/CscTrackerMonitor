@@ -18,6 +18,51 @@ _HEX_SEG_RE = re.compile(
     r"^(?:0x[0-9a-fA-F]+|(?=[0-9a-fA-F]*[a-fA-F])(?=[0-9a-fA-F]*\d)[0-9a-fA-F]{8,}|(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{16,})$"
 )
 _INT_SEG_RE = re.compile(r"^\d+$")
+_PROBE_EXT_RE = re.compile(
+    r"\.(?:php\d?|phtml|asp|aspx|ashx|asmx|jsp|jspx|cgi|bak|old|orig|swp|sql|sqlite|ini|htaccess|htpasswd|ds_store|pem|key)$",
+    re.IGNORECASE,
+)
+_PROBE_SEGMENTS = frozenset(
+    {
+        "wp-admin",
+        "wp-login",
+        "wp-content",
+        "wp-includes",
+        "wp-json",
+        "wp-config",
+        "wordpress",
+        "xmlrpc",
+        "cgi-bin",
+        "phpmyadmin",
+        "pma",
+        "myadmin",
+        "adminer",
+        "boaform",
+        "hnap1",
+        "autodiscover",
+        "eval-stdin",
+        "jmx-console",
+        "web-console",
+        ".git",
+        ".svn",
+        ".hg",
+        ".aws",
+        ".ssh",
+        ".vscode",
+        ".idea",
+        ".htaccess",
+        ".htpasswd",
+        ".ds_store",
+        ".bashrc",
+        ".profile",
+    }
+)
+_PROBE_SUBPATHS = (
+    "/vendor/phpunit",
+    "/owa/auth",
+    "/ecp/",
+    "/cgi-bin/",
+)
 
 _LEVEL_MAP = {
     "CRITICAL": "CRITICAL",
@@ -284,12 +329,42 @@ def parse_duration_seconds(value) -> Optional[float]:
     return num * factors.get(unit, 1.0)
 
 
+def is_probe_path(path: str) -> bool:
+    """Detect obvious external vulnerability scanner probes (collapsing to /:probe)."""
+    if not path:
+        return False
+    clean = str(path).split("?", 1)[0].split("#", 1)[0].strip()
+    if not clean or clean == "/":
+        return False
+    low = clean.lower()
+    if clean == "/:probe":
+        return True
+    if ".." in low or "%2e%2e" in low or "%00" in low or "\x00" in low:
+        return True
+    if any(sub in low for sub in _PROBE_SUBPATHS):
+        return True
+    parts = [seg for seg in low.split("/") if seg]
+    if not parts:
+        return False
+    # Preserve /.well-known/* (ACME / standard metadata)
+    if parts[0] == ".well-known":
+        return False
+    for seg in parts:
+        if seg in _PROBE_SEGMENTS or seg.startswith(".env") or seg.startswith("wp-"):
+            return True
+    if _PROBE_EXT_RE.search(parts[-1]):
+        return True
+    return False
+
+
 def normalize_http_path(path: str) -> str:
     if not path:
         return "/"
     clean = str(path).split("?", 1)[0].split("#", 1)[0].strip()
     if not clean:
         return "/"
+    if is_probe_path(clean):
+        return "/:probe"
     parts = [seg for seg in clean.split("/") if seg]
     if not parts:
         return "/"

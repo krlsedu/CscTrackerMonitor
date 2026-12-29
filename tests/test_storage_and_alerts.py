@@ -119,7 +119,7 @@ class TestStorageMetricsAndAlerts(unittest.TestCase):
         self.assertFalse(AlertEngine.is_ai_allowed_for_app("CscTrackerMonitor"))
         self.assertTrue(AlertEngine.is_ai_allowed_for_app("OrderApp"))
 
-        with patch("monitor.alert_engine.requests.post") as mock_post:
+        with patch("monitor.alert_engine.requests.Session.post") as mock_post:
             mock_post.return_value = MagicMock(status_code=200)
             engine.handle_alert(
                 app_name="CscTrackerAI",
@@ -345,7 +345,7 @@ class TestStorageMetricsAndAlerts(unittest.TestCase):
         now = datetime.now(timezone.utc)
         self.storage.record_error(fp, app, "ERROR", now, "Connection timed out", service_name=svc)
 
-        with patch("monitor.alert_engine.requests.post") as mock_post:
+        with patch("monitor.alert_engine.requests.Session.post") as mock_post:
             mock_post.return_value = MagicMock(status_code=200)
 
             # First 3 occurrences -> calls AI once and saves ai_summary
@@ -528,7 +528,7 @@ class TestStorageMetricsAndAlerts(unittest.TestCase):
         ai_mock.analyze_anomaly.return_value = "Desvio de host"
         engine = AlertEngine(cfg, self.storage, ai_mock, async_dispatch=False)
 
-        with patch("monitor.alert_engine.requests.post") as mock_post:
+        with patch("monitor.alert_engine.requests.Session.post") as mock_post:
             mock_post.return_value = MagicMock(status_code=200)
 
             # CRITICAL threshold for eff=25 -> ceil(2.5) = 3
@@ -581,7 +581,7 @@ class TestStorageMetricsAndAlerts(unittest.TestCase):
         self.storage.record_error("fp:forever1", "LegacySvc", "ERROR", old_ts, "Old boom", service_name="legacy")
         self.storage.flush()
         rebooted = AlertEngine(cfg, self.storage, ai_mock, async_dispatch=False)
-        with patch("monitor.alert_engine.requests.post") as mock_post:
+        with patch("monitor.alert_engine.requests.Session.post") as mock_post:
             mock_post.return_value = MagicMock(status_code=200)
             sent = rebooted.handle_alert(
                 "LegacySvc", "legacy-1", "fp:forever1", "ERROR", "Old boom", now_mono=10.0, service_name="legacy"

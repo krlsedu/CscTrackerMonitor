@@ -99,7 +99,7 @@ class TestAnomalyDetector(unittest.TestCase):
         engine = AlertEngine(self.config, self.storage, ai_mock, metrics=self.metrics, async_dispatch=False)
         detector = AnomalyDetector(self.config, self.storage, engine, metrics=self.metrics, boot_ts=now - timedelta(hours=3))
 
-        with patch("monitor.alert_engine.requests.post") as mock_post:
+        with patch("monitor.alert_engine.requests.Session.post") as mock_post:
             mock_post.return_value = MagicMock(status_code=200)
             found = detector.evaluate_once(now_utc=now, now_mono=100.0)
             self.assertEqual(found, [])
@@ -129,7 +129,7 @@ class TestAnomalyDetector(unittest.TestCase):
         engine = AlertEngine(cfg_single_cycle, self.storage, ai_mock, metrics=self.metrics, async_dispatch=False)
         detector = AnomalyDetector(cfg_single_cycle, self.storage, engine, metrics=self.metrics, boot_ts=now - timedelta(hours=30))
 
-        with patch("monitor.alert_engine.requests.post") as mock_post:
+        with patch("monitor.alert_engine.requests.Session.post") as mock_post:
             mock_post.return_value = MagicMock(status_code=200)
             found = detector.evaluate_once(now_utc=now, now_mono=100.0)
             types = {a["type"] for a in found}
@@ -187,7 +187,7 @@ class TestAnomalyDetector(unittest.TestCase):
             self.storage.record_docker_event(
                 now - timedelta(minutes=2), "WorkerApp", "worker-1", ev, exit_code="0", service_name="worker"
             )
-        with patch("monitor.alert_engine.requests.post") as mock_post:
+        with patch("monitor.alert_engine.requests.Session.post") as mock_post:
             mock_post.return_value = MagicMock(status_code=200)
             self.assertEqual(detector.evaluate_once(now_utc=now, now_mono=10.0), [])
 
@@ -251,7 +251,7 @@ class TestAnomalyDetector(unittest.TestCase):
             boot_ts=attached,
         )
 
-        with patch("monitor.alert_engine.requests.post") as mock_post:
+        with patch("monitor.alert_engine.requests.Session.post") as mock_post:
             mock_post.return_value = MagicMock(status_code=200)
             found = detector.evaluate_once(now_utc=now, now_mono=10.0)
             self.assertEqual(len(found), 1)
@@ -261,7 +261,7 @@ class TestAnomalyDetector(unittest.TestCase):
 
     def test_ai_provider_uses_ptbr_anomaly_task_name(self):
         provider = CscTrackerAIProvider("http://ai-processor:5000/analyze", "tok")
-        with patch("monitor.ai_provider.requests.post") as mock_post:
+        with patch("monitor.ai_provider.requests.Session.post") as mock_post:
             mock_post.return_value = MagicMock(
                 status_code=200,
                 json=lambda: {"response": "Possível gargalo no banco."},
@@ -295,7 +295,7 @@ class TestAnomalyDetector(unittest.TestCase):
         engine = AlertEngine(cfg, self.storage, NullAIProvider(), metrics=self.metrics, async_dispatch=False)
         detector = AnomalyDetector(cfg, self.storage, engine, metrics=self.metrics, boot_ts=now - timedelta(days=5))
 
-        with patch("monitor.alert_engine.requests.post") as mock_post:
+        with patch("monitor.alert_engine.requests.Session.post") as mock_post:
             mock_post.return_value = MagicMock(status_code=200)
             found_ok = detector.evaluate_once(now_utc=now, now_mono=100.0)
             self.assertEqual(found_ok, [])
@@ -315,7 +315,7 @@ class TestAnomalyDetector(unittest.TestCase):
         engine = AlertEngine(cfg, self.storage, NullAIProvider(), metrics=self.metrics, async_dispatch=False)
         detector = AnomalyDetector(cfg, self.storage, engine, metrics=self.metrics, boot_ts=now - timedelta(days=2))
 
-        with patch("monitor.alert_engine.requests.post") as mock_post:
+        with patch("monitor.alert_engine.requests.Session.post") as mock_post:
             mock_post.return_value = MagicMock(status_code=200)
             # Cycle 1 above threshold -> suppressed (only 1 window)
             for _ in range(400):
@@ -360,7 +360,7 @@ class TestAnomalyDetector(unittest.TestCase):
         engine = AlertEngine(cfg, self.storage, ai_mock, metrics=self.metrics, async_dispatch=False)
         detector = AnomalyDetector(cfg, self.storage, engine, metrics=self.metrics, boot_ts=now - timedelta(days=2))
 
-        with patch("monitor.alert_engine.requests.post") as mock_post:
+        with patch("monitor.alert_engine.requests.Session.post") as mock_post:
             mock_post.return_value = MagicMock(status_code=200)
             # Sustained 2 cycles at 400 logs (>300 limit, <1500 5x) -> WARNING goes to noise chat
             for cycle_min in (0, 5):
@@ -413,7 +413,7 @@ class TestAnomalyDetector(unittest.TestCase):
         engine = AlertEngine(cfg, self.storage, NullAIProvider(), metrics=self.metrics, async_dispatch=False)
         detector = AnomalyDetector(cfg, self.storage, engine, metrics=self.metrics, boot_ts=now - timedelta(days=2))
 
-        with patch("monitor.alert_engine.requests.post") as mock_post:
+        with patch("monitor.alert_engine.requests.Session.post") as mock_post:
             mock_post.return_value = MagicMock(status_code=200)
             # 1 -> 6 reqs in 5m is absorbed by floor=150 across 2 cycles
             for m in (0, 5):
@@ -484,7 +484,7 @@ class TestAnomalyDetector(unittest.TestCase):
         engine = AlertEngine(cfg, self.storage, NullAIProvider(), metrics=self.metrics, async_dispatch=False)
         detector = AnomalyDetector(cfg, self.storage, engine, metrics=self.metrics, boot_ts=now - timedelta(days=2))
 
-        with patch("monitor.alert_engine.requests.post") as mock_post:
+        with patch("monitor.alert_engine.requests.Session.post") as mock_post:
             mock_post.return_value = MagicMock(status_code=200)
             res = detector.evaluate_once(now_utc=now, now_mono=100.0)
             self.assertEqual([a["type"] for a in res], ["http_endpoint_latency"])
@@ -580,7 +580,7 @@ class TestAnomalyDetector(unittest.TestCase):
             boot_ts=thu_now - timedelta(days=5),
         )
 
-        with patch("monitor.alert_engine.requests.post") as mock_post:
+        with patch("monitor.alert_engine.requests.Session.post") as mock_post:
             mock_post.return_value = MagicMock(status_code=200)
 
             # Saturday with 0 traffic & no weekend baseline -> must NOT alert
@@ -689,7 +689,7 @@ class TestAnomalyDetector(unittest.TestCase):
             boot_ts=now - timedelta(days=5),
         )
 
-        with patch("monitor.alert_engine.requests.post") as mock_post:
+        with patch("monitor.alert_engine.requests.Session.post") as mock_post:
             mock_post.return_value = MagicMock(status_code=200)
             found = detector.evaluate_once(now_utc=now, now_mono=100.0)
             types = {a["type"] for a in found}
@@ -744,7 +744,7 @@ class TestAnomalyDetector(unittest.TestCase):
                 get_containers_info=lambda: containers,
                 boot_ts=boot,
             )
-            with patch("monitor.alert_engine.requests.post") as mock_post:
+            with patch("monitor.alert_engine.requests.Session.post") as mock_post:
                 mock_post.return_value = MagicMock(status_code=200)
                 res_warn = detector.evaluate_once(now_utc=now_warn, now_mono=100.0)
                 self.assertEqual([a["type"] for a in res_warn], ["silence"])
@@ -767,7 +767,7 @@ class TestAnomalyDetector(unittest.TestCase):
             get_containers_info=lambda: containers,
             boot_ts=boot,
         )
-        with patch("monitor.alert_engine.requests.post") as mock_post:
+        with patch("monitor.alert_engine.requests.Session.post") as mock_post:
             mock_post.return_value = MagicMock(status_code=200)
             self.assertEqual(detector_ok.evaluate_once(now_utc=now_warn, now_mono=9000.0), [])
 

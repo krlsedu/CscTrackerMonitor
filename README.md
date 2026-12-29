@@ -143,6 +143,11 @@ scrape_configs:
 | `monitor_anomalies_total` | Counter | `host`, `app`, `service`, `type` |
 | `monitor_monitored_containers` | Gauge | `host` |
 | `monitor_host_up` | Gauge | `host` |
+| `monitor_alerts_dropped_total` | Counter | `reason` |
+| `monitor_telegram_errors_total` | Counter | `operation`, `reason` |
+| `monitor_flush_duration_seconds` | Histogram | *(none)* |
+
+> External scanner probes (`.php`, `.asp`, `.env`, `/wp-*`, `/cgi-bin/*`, traversal `..`, etc.) are automatically collapsed to `/:probe` and excluded from `MONITOR_MAX_PATH_CARDINALITY` so they never push real routes into `/:other`.
 
 ### Grafana Dashboards
 
@@ -188,7 +193,7 @@ Evaluated periodically (`ANOMALY_CHECK_INTERVAL_SECONDS=60`) over `ANOMALY_WINDO
 | `http_endpoint_latency` / `http_endpoint_latency_severe` | `WARNING` / `ERROR` | Individual endpoint latency exceeds `max(3.0s, baseline * 3.0, p99 * 1.5)` (min `5` reqs; deduplicated when a service-wide latency alert is active). |
 | `http_5xx_spike` | `ERROR` | `>= 3` 5xx responses and `>= 5.0%` 5xx rate in window. |
 | `http_4xx_spike` / `http_4xx_spike_severe` | `WARNING` / `ERROR` | `>= 10` 4xx responses and `>= max(25%, baseline * 3)` (`>= 50` and `>= min(90%, max(limit * 2, 80%))` triggers `severe`). |
-| `http_volume_drop` / `http_volume_drop_severe` | `WARNING` / `ERROR` | Traffic drops `<= 20%` of weekday/weekend hourly baseline and `<= p05` (with `baseline >= 50` and `p05 > 0`) for `3` cycles (`<= 5%` for `10` cycles triggers `severe`). |
+| `http_volume_drop` / `http_volume_drop_severe` *(+ `*_correlated`)* | `WARNING` / `ERROR` | Traffic drops `<= 20%` of adaptive weekday/weekend hourly baseline (`min(14d, 3d)`) and strictly below `p05 * (1 - 10%)` (with `baseline >= 50`, `p05 > 0`) for `3` cycles (`<= 5%` for `10` cycles triggers `severe`). Simultaneous drops of `>= 2` services on the same host are grouped into a single correlated alert. |
 | `crash_loop` | `CRITICAL` | Container restarts/unexpected exits `>= 3` times in `10m` (always active, no warm-up required). |
 | `silence` / `silence_severe` | `WARNING` / `ERROR` | Opt-in running container produces zero logs and HTTP traffic for `>= 15m` (`5x` triggers `severe`). |
 | `host_offline` / `host_recovered` | `CRITICAL` / `INFO` | Remote/local Docker host unreachable for `>= 3m` and recovery notification. |
@@ -291,6 +296,8 @@ Evaluated periodically (`ANOMALY_CHECK_INTERVAL_SECONDS=60`) over `ANOMALY_WINDO
 | `ANOMALY_HTTP_DROP_SEVERE_RATIO` | `0.05` | Max traffic ratio vs baseline (`<= 5%`) for `http_volume_drop_severe`. |
 | `ANOMALY_HTTP_DROP_CONSECUTIVE` | `3` | Consecutive cycles required for `http_volume_drop` (`WARNING`). |
 | `ANOMALY_HTTP_DROP_SEVERE_CONSECUTIVE` | `10` | Consecutive cycles required for `http_volume_drop_severe` (`ERROR`). |
+| `ANOMALY_HTTP_DROP_P05_MARGIN` | `0.10` | Strict margin below historical `p05` (`reqs < p05 * (1 - margin)`) required for `http_volume_drop`. |
+| `ANOMALY_HTTP_DROP_RECENT_DAYS` | `3` | Recent days window combined via `min(baseline_days, recent_days)` for adaptive `http_volume_drop` baseline. |
 | `ANOMALY_RESTART_THRESHOLD` | `3` | Restarts/unexpected exits within window to trigger `crash_loop` (min `2`). |
 | `ANOMALY_RESTART_WINDOW_MINUTES` | `10` | Window in minutes for `crash_loop` (min `1`). |
 | `ANOMALY_SILENCE_MINUTES` | `15` | Inactivity minutes before firing `silence` on opt-in containers. |
