@@ -304,6 +304,7 @@ Avaliada periodicamente (`ANOMALY_CHECK_INTERVAL_SECONDS=60`) sobre janelas de `
 
 - Use `AI_PROVIDER=none` (e `AI_ENABLED=false`) para operar sem dependências externas de IA.
 - Use `AI_PROVIDER=csctracker` para integrar com um gateway `/analyze`, ou crie seu próprio provedor herdando `AIProvider` em [`monitor/ai_provider.py`](monitor/ai_provider.py) (veja [`CONTRIBUTING.md`](CONTRIBUTING.md#implementing-a-new-aiprovider)).
+- **Triagem SRE Enxuta e Cache Versionado:** Antes da chamada à IA, stacktraces são podados mantendo exceção, mensagem final e últimos 3–5 frames da aplicação (removendo ruído de frameworks), enriquecidos com cabeçalho operacional compacto do SQLite (`host`, `service`, `first_seen`, contagem `24h` vs. total, `restarts_15m` e erros/anomalias simultâneos no mesmo host em `±2m`) e roteados por severidade (`lite`/`minimal` para `WARNING`, `ERROR`, `first_seen_noise`, parse de regras e chat; `flash`/`low` para `CRITICAL` no canal principal, `http_5xx_spike`, `http_volume_drop_severe` e `crash_loop`). Os resumos são versionados por `ai_prompt_version` (`PROMPT_VERSION`) para reavaliação *lazy* sem apagar o histórico de `error_fingerprints`.
 - **Trava Anti-Loop:** `AlertEngine.is_ai_allowed_for_app` bloqueia automaticamente triagem por IA para logs originados de serviços de IA (`CscTrackerIA`, `CscTrackerAI`, `CscTrackerAiCore`, `AiProcessor`) e do próprio `CscTrackerMonitor`.
 
 ---

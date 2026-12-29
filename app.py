@@ -420,6 +420,7 @@ def start_background_services(
             get_containers_info=watcher.get_monitored_containers_info,
             boot_ts=watcher.boot_ts,
         )
+        alert_engine.set_recent_anomalies_provider(anomaly_detector.get_recent_anomalies)
         bot = TelegramBot(
             config=cfg,
             storage=storage,

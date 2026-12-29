@@ -363,6 +363,12 @@ class MonitorStorage:
                 (host,),
             )
 
+    def _migrate_add_ai_prompt_version(self, cur: sqlite3.Cursor) -> None:
+        if "ai_prompt_version" not in self._table_columns(cur, "error_fingerprints"):
+            cur.execute(
+                "ALTER TABLE error_fingerprints ADD COLUMN ai_prompt_version TEXT"
+            )
+
     def _init_schema(self) -> None:
         with self._db_lock:
             cur = self._conn.cursor()
@@ -409,6 +415,7 @@ class MonitorStorage:
                     count INTEGER NOT NULL,
                     last_sample TEXT NOT NULL,
                     ai_summary TEXT,
+                    ai_prompt_version TEXT,
                     PRIMARY KEY(fingerprint, host_name, app_name, service_name)
                 );
 
@@ -464,6 +471,7 @@ class MonitorStorage:
             self._migrate_add_service_name(cur)
             self._migrate_add_status_code(cur)
             self._migrate_add_host_name(cur)
+            self._migrate_add_ai_prompt_version(cur)
             cur.executescript(
                 """
                 CREATE INDEX IF NOT EXISTS idx_log_buckets_ts ON log_stats_buckets(bucket_ts);
@@ -557,6 +565,7 @@ class MonitorStorage:
         ai_summary: Optional[str] = None,
         service_name: str = "",
         host_name: str = "",
+        ai_prompt_version: Optional[str] = None,
     ) -> None:
         h = self._resolve_host(host_name)
         fp = _normalize_fp(fingerprint)
@@ -576,6 +585,7 @@ class MonitorStorage:
                     "count": 1,
                     "sample": sample[:1000],
                     "ai_summary": ai_summary,
+                    "ai_prompt_version": ai_prompt_version if ai_summary else None,
                 }
             else:
                 existing["level"] = level
@@ -587,6 +597,7 @@ class MonitorStorage:
                 existing["count"] += 1
                 if ai_summary:
                     existing["ai_summary"] = ai_summary
+                    existing["ai_prompt_version"] = ai_prompt_version
             self._error_buckets[bucket_key] = self._error_buckets.get(bucket_key, 0) + 1
 
     def update_error_ai_summary(
@@ -596,24 +607,28 @@ class MonitorStorage:
         ai_summary: str,
         service_name: str = "",
         host_name: str = "",
+        prompt_version: Optional[str] = None,
     ) -> None:
         if not ai_summary:
             return
         h = self._resolve_host(host_name)
         fp = _normalize_fp(fingerprint)
         svc = _resolve_svc(app_name, service_name)
+        trimmed = ai_summary[:1000]
         with self._buf_lock:
             existing = self._error_updates.get((fp, h, app_name, svc))
             if existing is not None:
-                existing["ai_summary"] = ai_summary
+                existing["ai_summary"] = trimmed
+                existing["ai_prompt_version"] = prompt_version
                 return
         with self._db_lock:
             self._conn.execute(
                 """
-                UPDATE error_fingerprints SET ai_summary = ?
+                UPDATE error_fingerprints
+                SET ai_summary = ?, ai_prompt_version = ?
                 WHERE fingerprint = ? AND host_name = ? AND app_name = ? AND service_name = ?
                 """,
-                (ai_summary[:1000], fp, h, app_name, svc),
+                (trimmed, prompt_version, fp, h, app_name, svc),
             )
             self._conn.commit()
 
@@ -623,6 +638,7 @@ class MonitorStorage:
         app_name: str,
         service_name: str = "",
         host_name: str = "",
+        expected_prompt_version: Optional[str] = None,
     ) -> Optional[str]:
         h = self._resolve_host(host_name)
         fp = _normalize_fp(fingerprint)
@@ -630,18 +646,212 @@ class MonitorStorage:
         with self._buf_lock:
             existing = self._error_updates.get((fp, h, app_name, svc))
             if existing is not None and existing.get("ai_summary"):
-                return existing["ai_summary"]
+                if (
+                    expected_prompt_version is None
+                    or existing.get("ai_prompt_version") == expected_prompt_version
+                ):
+                    return existing["ai_summary"]
+                return None
         with self._db_lock:
             row = self._conn.execute(
                 """
-                SELECT ai_summary FROM error_fingerprints
+                SELECT ai_summary, ai_prompt_version FROM error_fingerprints
                 WHERE fingerprint = ? AND host_name = ? AND app_name = ? AND service_name = ?
                 """,
                 (fp, h, app_name, svc),
             ).fetchone()
             if row is not None and row["ai_summary"]:
-                return row["ai_summary"]
+                if (
+                    expected_prompt_version is None
+                    or row["ai_prompt_version"] == expected_prompt_version
+                ):
+                    return row["ai_summary"]
             return None
+
+    def get_operational_context(
+        self,
+        host_name: str,
+        app_name: str,
+        service_name: str,
+        fingerprint: str,
+        now_utc: Optional[datetime] = None,
+        co_window_minutes: int = 2,
+        restart_window_minutes: int = 15,
+        max_co_errors: int = 4,
+    ) -> dict:
+        """Return compact operational context from SQLite + in-RAM buffers without forcing flush."""
+        h = self._resolve_host(host_name)
+        svc = _resolve_svc(app_name, service_name)
+        fp = _normalize_fp(fingerprint)
+        now = now_utc or datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        else:
+            now = now.astimezone(timezone.utc)
+
+        now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        cutoff_24h_bucket = _minute_bucket(now - timedelta(hours=24))
+        cutoff_15m_iso = (now - timedelta(minutes=max(1, restart_window_minutes))).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        co_start_iso = (now - timedelta(minutes=max(1, co_window_minutes))).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        co_end_iso = (now + timedelta(minutes=max(1, co_window_minutes))).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+
+        ram_fp: Optional[dict] = None
+        ram_24h = 0
+        ram_die = 0
+        ram_restart = 0
+        ram_co: Dict[Tuple[str, str, str], dict] = {}
+        with self._buf_lock:
+            raw_cur = self._error_updates.get((fp, h, app_name, svc))
+            if raw_cur is not None:
+                ram_fp = dict(raw_cur)
+            for (b_ts, bh, bapp, bsvc, bfp), cnt in self._error_buckets.items():
+                if (
+                    bh == h
+                    and bapp == app_name
+                    and bsvc == svc
+                    and bfp == fp
+                    and b_ts >= cutoff_24h_bucket
+                ):
+                    ram_24h += cnt
+            for ev_ts, ev_h, ev_app, ev_svc, _cname, ev_type, _ec, _det in self._docker_events:
+                if (
+                    ev_h == h
+                    and (ev_svc == svc or ev_app == app_name)
+                    and cutoff_15m_iso <= ev_ts <= now_iso
+                ):
+                    if ev_type == "die":
+                        ram_die += 1
+                    elif ev_type == "restart":
+                        ram_restart += 1
+            for (efp, eh, eapp, esvc), item in self._error_updates.items():
+                if eh != h or (efp == fp and eapp == app_name and esvc == svc):
+                    continue
+                last_seen = item.get("last_seen") or ""
+                if co_start_iso <= last_seen <= co_end_iso:
+                    ram_co[(eapp, esvc, efp)] = {
+                        "app_name": eapp,
+                        "service_name": esvc,
+                        "fingerprint": efp,
+                        "level": item.get("level") or "ERROR",
+                        "last_seen": last_seen,
+                        "sample": item.get("sample") or "",
+                    }
+
+        with self._db_lock:
+            fp_row = self._conn.execute(
+                """
+                SELECT first_seen, count
+                FROM error_fingerprints
+                WHERE fingerprint = ? AND host_name = ? AND app_name = ? AND service_name = ?
+                """,
+                (fp, h, app_name, svc),
+            ).fetchone()
+
+            win_row = self._conn.execute(
+                """
+                SELECT COALESCE(SUM(count), 0) AS total
+                FROM error_fingerprint_buckets
+                WHERE bucket_ts >= ? AND host_name = ? AND app_name = ? AND service_name = ? AND fingerprint = ?
+                """,
+                (cutoff_24h_bucket, h, app_name, svc, fp),
+            ).fetchone()
+
+            res_row = self._conn.execute(
+                """
+                SELECT
+                    SUM(CASE WHEN event_type = 'die' THEN 1 ELSE 0 END) AS die_count,
+                    SUM(CASE WHEN event_type = 'restart' THEN 1 ELSE 0 END) AS restart_count
+                FROM docker_events
+                WHERE host_name = ?
+                  AND (service_name = ? OR app_name = ?)
+                  AND ts >= ? AND ts <= ?
+                  AND event_type IN ('die', 'restart')
+                """,
+                (h, svc, app_name, cutoff_15m_iso, now_iso),
+            ).fetchone()
+
+            co_rows = self._conn.execute(
+                """
+                SELECT app_name, service_name, fingerprint, level, last_seen, last_sample
+                FROM error_fingerprints
+                WHERE host_name = ?
+                  AND last_seen >= ? AND last_seen <= ?
+                  AND NOT (fingerprint = ? AND app_name = ? AND service_name = ?)
+                ORDER BY last_seen DESC
+                LIMIT ?
+                """,
+                (h, co_start_iso, co_end_iso, fp, app_name, svc, max(1, max_co_errors) * 2),
+            ).fetchall()
+
+        db_first = str(fp_row["first_seen"]) if fp_row is not None and fp_row["first_seen"] else ""
+        ram_first = str(ram_fp["first_seen"]) if ram_fp and ram_fp.get("first_seen") else ""
+        candidates_first = [x for x in (db_first, ram_first) if x]
+        first_seen = min(candidates_first) if candidates_first else now_iso
+
+        db_count = int(fp_row["count"] or 0) if fp_row is not None else 0
+        ram_count = int(ram_fp.get("count") or 0) if ram_fp else 0
+        total_count = db_count + ram_count
+
+        db_24h = int(win_row["total"] or 0) if win_row is not None else 0
+        window_count_24h = db_24h + ram_24h
+
+        db_die = int(res_row["die_count"] or 0) if res_row is not None else 0
+        db_restart = int(res_row["restart_count"] or 0) if res_row is not None else 0
+        restarts_15m = max(db_die + ram_die, db_restart + ram_restart)
+
+        merged_co: Dict[Tuple[str, str, str], dict] = {}
+        for r in co_rows:
+            k = (r["app_name"], r["service_name"], r["fingerprint"])
+            merged_co[k] = {
+                "app_name": r["app_name"],
+                "service_name": r["service_name"],
+                "fingerprint": r["fingerprint"],
+                "level": r["level"] or "ERROR",
+                "last_seen": r["last_seen"] or "",
+                "sample": r["last_sample"] or "",
+            }
+        for k, item in ram_co.items():
+            prev = merged_co.get(k)
+            if prev is None or item["last_seen"] >= prev["last_seen"]:
+                merged_co[k] = item
+
+        co_sorted = sorted(
+            merged_co.values(), key=lambda x: x["last_seen"], reverse=True
+        )[: max(1, max_co_errors)]
+        co_compact = []
+        for item in co_sorted:
+            first_line = ""
+            for ln in str(item.get("sample") or "").splitlines():
+                if ln.strip():
+                    first_line = ln.strip()
+                    break
+            co_compact.append(
+                {
+                    "app_name": item["app_name"],
+                    "service_name": item["service_name"],
+                    "fingerprint": item["fingerprint"],
+                    "level": item["level"],
+                    "sample_head": first_line[:60],
+                }
+            )
+
+        return {
+            "host_name": h,
+            "app_name": app_name,
+            "service_name": svc,
+            "fingerprint": fp,
+            "first_seen": first_seen,
+            "window_count_24h": window_count_24h,
+            "total_count": total_count,
+            "restarts_15m": restarts_15m,
+            "co_occurring_errors": co_compact,
+        }
 
     def record_docker_event(
         self,
@@ -746,15 +956,19 @@ class MonitorStorage:
                     self._conn.executemany(
                         """
                         INSERT INTO error_fingerprints
-                            (fingerprint, host_name, app_name, service_name, level, first_seen, last_seen, count, last_sample, ai_summary)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            (fingerprint, host_name, app_name, service_name, level, first_seen, last_seen, count, last_sample, ai_summary, ai_prompt_version)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(fingerprint, host_name, app_name, service_name) DO UPDATE SET
                             level = excluded.level,
                             first_seen = MIN(error_fingerprints.first_seen, excluded.first_seen),
                             last_seen = MAX(error_fingerprints.last_seen, excluded.last_seen),
                             count = error_fingerprints.count + excluded.count,
                             last_sample = excluded.last_sample,
-                            ai_summary = COALESCE(excluded.ai_summary, error_fingerprints.ai_summary)
+                            ai_summary = COALESCE(excluded.ai_summary, error_fingerprints.ai_summary),
+                            ai_prompt_version = CASE
+                                WHEN excluded.ai_summary IS NOT NULL THEN excluded.ai_prompt_version
+                                ELSE error_fingerprints.ai_prompt_version
+                            END
                         """,
                         [
                             (
@@ -768,6 +982,7 @@ class MonitorStorage:
                                 item["count"],
                                 item["sample"],
                                 item["ai_summary"],
+                                item.get("ai_prompt_version"),
                             )
                             for (fp, h, app, svc), item in error_updates.items()
                         ],

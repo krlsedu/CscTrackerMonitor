@@ -3,12 +3,88 @@ from datetime import datetime, timezone
 import json
 import re
 import sys
-from typing import Any, Optional
+from typing import Any, List, Optional, Tuple
 
 import requests
 
 from monitor.config import MonitorConfig
 from monitor.i18n import is_english, normalize_language
+
+PROMPT_VERSION = "v2"
+CRITICAL_ANOMALY_TYPES = frozenset(
+    {"http_5xx_spike", "http_volume_drop_severe", "crash_loop"}
+)
+
+_PY_FRAME_RE = re.compile(r'^\s*File\s+"([^"]+)",\s+line\s+\d+')
+_JAVA_FRAME_RE = re.compile(r"^\s*at\s+(?:[\w.$@-]+/+)?([\w.$<>]+)\(")
+_JAVA_CAUSED_BY_RE = re.compile(r"^\s*Caused by:\s*")
+_JAVA_OMITTED_RE = re.compile(r"^\s*\.\.\.\s*\d+\s+(?:more|common frames omitted)\b")
+_PY_EXC_CHAIN_RE = re.compile(
+    r"^\s*(?:During handling of the above exception|The above exception was the direct cause)"
+)
+_PY_NOISE_PATH_MARKERS = (
+    "site-packages",
+    "dist-packages",
+    "/usr/lib/python",
+    "/usr/local/lib/python",
+    "<frozen",
+    "importlib",
+    "/flask/",
+    "/werkzeug/",
+    "/jinja2/",
+    "/click/",
+    "/waitress/",
+    "/gunicorn/",
+    "/uvicorn/",
+    "/starlette/",
+    "/fastapi/",
+    "/sqlalchemy/",
+    "/urllib3/",
+    "/requests/",
+    "/httpx/",
+    "/aiohttp/",
+    "/django/",
+    "/celery/",
+    "/kombu/",
+    "/asyncio/",
+    "/concurrent/futures/",
+    "/threading.py",
+)
+_PY_APP_PATH_MARKERS = (
+    "/app/",
+    "/src/",
+    "/workspace/",
+    "\\app\\",
+    "\\src\\",
+)
+_JAVA_NOISE_PREFIXES = (
+    "java.",
+    "javax.",
+    "jakarta.",
+    "sun.",
+    "com.sun.",
+    "jdk.",
+    "org.springframework.",
+    "org.apache.",
+    "org.hibernate.",
+    "org.eclipse.",
+    "org.jboss.",
+    "io.netty.",
+    "io.undertow.",
+    "reactor.",
+    "com.fasterxml.",
+    "org.slf4j.",
+    "ch.qos.logback.",
+    "com.zaxxer.hikari.",
+    "org.postgresql.",
+    "com.mysql.",
+    "net.bytebuddy.",
+    "org.aspectj.",
+    "kotlin.",
+    "kotlinx.",
+    "scala.",
+)
+_JAVA_APP_PREFIXES = ("com.csctracker.",)
 
 _RULE_PROMPT_TEMPLATE = (
     "Você interpreta comandos de operador para regras de monitoramento de logs.\n"
@@ -32,9 +108,17 @@ _RULE_PROMPT_TEMPLATE = (
 )
 
 _TRIAGE_PROMPT = (
-    "Você é um engenheiro SRE analisando um erro ou evento Docker em produção. "
-    "Responda em português (PT-BR), de forma direta e enxuta (no máximo 3 frases curtas), "
-    "indicando a causa provável e a ação recomendada sem repetir o stacktrace."
+    "Você é um engenheiro SRE analisando um erro ou evento Docker em produção.\n"
+    "Responda em português (PT-BR), em texto simples (sem Markdown), de forma ultra-enxuta (máximo ~180 tokens).\n"
+    "Regras obrigatórias:\n"
+    "- Baseie-se estritamente nos fatos literais do log/stacktrace e do cabeçalho operacional abaixo.\n"
+    "- PROIBIDO inventar ou supor causas externas (mudança em API externa, queda de provedor, rede ou banco fora do ar) sem evidência literal no log ou na correlação simultânea do host.\n"
+    "- Se o log mostrar apenas o sintoma sem provar a origem, declare a causa como incerta.\n"
+    "- Não repita o stacktrace.\n"
+    "Responda EXATAMENTE em 3 linhas curtas neste formato:\n"
+    "O que é: <fato literal + arquivo/linha se presente>\n"
+    "Causa: <causa confirmada no log/correlação, ou incerta sem evidência literal>\n"
+    "Próximo passo: <1 verificação objetiva>"
 )
 
 _NL_QUERY_PROMPT = (
@@ -46,9 +130,16 @@ _NL_QUERY_PROMPT = (
 )
 
 _ANOMALY_PROMPT = (
-    "Você é um engenheiro SRE analisando uma anomalia comportamental em produção. "
-    "Responda em português (PT-BR), de forma direta e enxuta (no máximo 3 frases curtas), "
-    "indicando a causa provável do desvio em relação ao baseline e a ação recomendada."
+    "Você é um engenheiro SRE analisando uma anomalia comportamental em produção.\n"
+    "Responda em português (PT-BR), em texto simples (sem Markdown), de forma ultra-enxuta (máximo ~180 tokens).\n"
+    "Regras obrigatórias:\n"
+    "- Baseie-se estritamente nos dados da anomalia e no cabeçalho operacional abaixo.\n"
+    "- PROIBIDO inventar causas externas ou não comprovadas sem evidência literal nos dados ou na correlação simultânea do host.\n"
+    "- Se os dados mostrarem apenas o desvio sem comprovar a causa raiz, declare a causa como incerta.\n"
+    "Responda EXATAMENTE em 3 linhas curtas neste formato:\n"
+    "O que é: <desvio literal observado e magnitude>\n"
+    "Causa: <causa confirmada pelos dados/correlação no host, ou incerta sem evidência>\n"
+    "Próximo passo: <1 verificação objetiva>"
 )
 
 _RULE_PROMPT_TEMPLATE_EN = (
@@ -73,9 +164,17 @@ _RULE_PROMPT_TEMPLATE_EN = (
 )
 
 _TRIAGE_PROMPT_EN = (
-    "You are an SRE engineer analyzing a production error or Docker event. "
-    "Reply in English, directly and concisely (at most 3 short sentences), "
-    "stating the probable root cause and recommended action without repeating the stacktrace."
+    "You are an SRE engineer analyzing a production error or Docker event.\n"
+    "Reply in English, in plain text (no Markdown), ultra-concisely (max ~180 tokens).\n"
+    "Mandatory rules:\n"
+    "- Rely strictly on the literal facts in the log/stacktrace and operational header below.\n"
+    "- NEVER invent or guess external causes (external API changes, provider outage, network or DB down) without literal evidence in the log or simultaneous host correlation.\n"
+    "- If the log only shows the symptom without proving the origin, state that the cause is uncertain.\n"
+    "- Do not repeat the stacktrace.\n"
+    "Reply in EXACTLY 3 short lines in this format:\n"
+    "What: <literal fact + file/line if present>\n"
+    "Cause: <cause confirmed in log/correlation, or uncertain without literal evidence>\n"
+    "Next step: <1 objective check>"
 )
 
 _NL_QUERY_PROMPT_EN = (
@@ -87,10 +186,201 @@ _NL_QUERY_PROMPT_EN = (
 )
 
 _ANOMALY_PROMPT_EN = (
-    "You are an SRE engineer analyzing a behavioral anomaly in production. "
-    "Reply in English, directly and concisely (at most 3 short sentences), "
-    "stating the probable cause of the deviation from the baseline and the recommended action."
+    "You are an SRE engineer analyzing a behavioral anomaly in production.\n"
+    "Reply in English, in plain text (no Markdown), ultra-concisely (max ~180 tokens).\n"
+    "Mandatory rules:\n"
+    "- Rely strictly on the anomaly metrics and operational header below.\n"
+    "- NEVER invent unproven or external causes without literal evidence in the metrics or simultaneous host correlation.\n"
+    "- If the metrics only show the deviation without proving the root cause, state that the cause is uncertain.\n"
+    "Reply in EXACTLY 3 short lines in this format:\n"
+    "What: <literal observed deviation and magnitude>\n"
+    "Cause: <cause confirmed by metrics/host correlation, or uncertain without evidence>\n"
+    "Next step: <1 objective check>"
 )
+
+
+def _is_python_app_frame(file_path: str) -> bool:
+    low = (file_path or "").strip().lower().replace("\\", "/")
+    if not low:
+        return False
+    if any(marker in low for marker in _PY_NOISE_PATH_MARKERS):
+        return False
+    if any(marker.replace("\\", "/") in low for marker in _PY_APP_PATH_MARKERS):
+        return True
+    return True
+
+
+def _is_java_app_frame(symbol: str) -> bool:
+    sym = (symbol or "").strip()
+    if not sym:
+        return False
+    if any(sym.startswith(prefix) for prefix in _JAVA_APP_PREFIXES):
+        return True
+    return not any(sym.startswith(prefix) for prefix in _JAVA_NOISE_PREFIXES)
+
+
+def _truncate_preserving_tail(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 40:
+        return text[:max_chars]
+    tail_budget = min(400, max_chars // 3)
+    head_budget = max_chars - tail_budget - 9
+    return f"{text[:head_budget].rstrip()}\n[...]\n{text[-tail_budget:].lstrip()}"
+
+
+def prune_stacktrace_for_ai(
+    text: str,
+    max_app_frames: int = 5,
+    max_chars: int = 1800,
+) -> str:
+    """Prune framework frames while keeping exception, final message and last 3-5 app frames."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+
+    lines = [ln.rstrip() for ln in raw.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+
+    has_py = any(_PY_FRAME_RE.match(ln) for ln in lines) or any(
+        "Traceback (most recent call last):" in ln for ln in lines
+    )
+    has_java = any(_JAVA_FRAME_RE.match(ln) for ln in lines)
+
+    if not has_py and not has_java:
+        return _truncate_preserving_tail("\n".join(lines), max_chars)
+
+    max_frames = max(3, int(max_app_frames))
+
+    if has_py:
+        header_lines: List[str] = []
+        all_frames: List[Tuple[bool, List[str]]] = []
+        tail_lines: List[str] = []
+        in_trace = False
+        idx = 0
+        while idx < len(lines):
+            ln = lines[idx]
+            if "Traceback (most recent call last):" in ln:
+                in_trace = True
+                idx += 1
+                continue
+            m = _PY_FRAME_RE.match(ln)
+            if m:
+                in_trace = True
+                block = [ln.strip()]
+                if idx + 1 < len(lines):
+                    nxt = lines[idx + 1]
+                    if (
+                        nxt[:1].isspace()
+                        and not _PY_FRAME_RE.match(nxt)
+                        and not _PY_EXC_CHAIN_RE.match(nxt)
+                        and "Traceback (most recent call last):" not in nxt
+                    ):
+                        block.append("  " + nxt.strip())
+                        idx += 1
+                all_frames.append((_is_python_app_frame(m.group(1)), block))
+                idx += 1
+                continue
+            if not in_trace:
+                if len(header_lines) < 2:
+                    header_lines.append(ln.strip())
+            elif not _PY_EXC_CHAIN_RE.match(ln):
+                tail_lines.append(ln.strip())
+            idx += 1
+
+        app_frames = [blk for is_app, blk in all_frames if is_app]
+        chosen = app_frames[-max_frames:] if app_frames else [blk for _, blk in all_frames[-4:]]
+        out: List[str] = []
+        out.extend(header_lines)
+        for blk in chosen:
+            out.extend(blk)
+        if tail_lines:
+            # Keep the final exception + message (up to last 3 non-frame tail lines)
+            for tln in tail_lines[-3:]:
+                if tln not in out:
+                    out.append(tln)
+        return _truncate_preserving_tail("\n".join(out), max_chars)
+
+    # Java / JVM stacktrace: keep outer exception header, every Caused by header,
+    # and up to max_frames application frames prioritizing the deepest cause.
+    sections: List[Tuple[str, List[Tuple[bool, str]]]] = []
+    pre_header: List[str] = []
+    cur_header: Optional[str] = None
+    cur_frames: List[Tuple[bool, str]] = []
+
+    for ln in lines:
+        if _JAVA_OMITTED_RE.match(ln):
+            continue
+        m = _JAVA_FRAME_RE.match(ln)
+        if m:
+            if cur_header is None:
+                cur_header = pre_header.pop() if pre_header else ""
+            cur_frames.append((_is_java_app_frame(m.group(1)), ln.strip()))
+            continue
+        if _JAVA_CAUSED_BY_RE.match(ln):
+            if cur_header is not None or cur_frames:
+                sections.append((cur_header or "", cur_frames))
+            cur_header = ln.strip()
+            cur_frames = []
+            continue
+        if cur_header is None and not cur_frames:
+            if len(pre_header) < 2:
+                pre_header.append(ln.strip())
+        elif not cur_frames:
+            cur_header = f"{cur_header}\n{ln.strip()}" if cur_header else ln.strip()
+        else:
+            sections.append((cur_header or "", cur_frames))
+            cur_header = ln.strip()
+            cur_frames = []
+
+    if cur_header is not None or cur_frames:
+        sections.append((cur_header or "", cur_frames))
+
+    # Allocate app frames budget prioritizing deepest cause first
+    remaining = max_frames
+    chosen_by_sec: List[List[str]] = [[] for _ in sections]
+    has_any_app = any(
+        is_app for _, frames in sections for is_app, _ in frames
+    )
+    for sec_idx in range(len(sections) - 1, -1, -1):
+        if remaining <= 0:
+            break
+        _, frames = sections[sec_idx]
+        if has_any_app:
+            picked = [fln for is_app, fln in frames if is_app][:remaining]
+        else:
+            picked = [fln for _, fln in frames][: min(3, remaining)]
+        chosen_by_sec[sec_idx] = picked
+        remaining -= len(picked)
+
+    out_java: List[str] = list(pre_header)
+    for (hdr, _), picked in zip(sections, chosen_by_sec):
+        if hdr:
+            out_java.append(hdr)
+        out_java.extend(picked)
+    return _truncate_preserving_tail("\n".join(out_java), max_chars)
+
+
+def resolve_ai_routing(
+    *,
+    level: str = "ERROR",
+    reason: str = "",
+    anomaly_type: str = "",
+) -> Tuple[str, str]:
+    """Return (model, thinking_level) according to severity-based paid routing."""
+    norm_level = (level or "").strip().upper()
+    norm_reason = (reason or "").strip().lower()
+    norm_anom = (anomaly_type or "").strip().lower()
+
+    if norm_anom:
+        if norm_anom in CRITICAL_ANOMALY_TYPES or norm_level == "CRITICAL":
+            return "flash", "low"
+        return "lite", "minimal"
+
+    if norm_level == "CRITICAL" and norm_reason != "first_seen_noise":
+        return "flash", "low"
+    return "lite", "minimal"
 
 
 def _stderr(msg: str) -> None:
@@ -189,8 +479,17 @@ def validate_rule_payload(data: Any) -> Optional[dict]:
 
 
 class AIProvider(ABC):
+    prompt_version: str = PROMPT_VERSION
+
     @abstractmethod
-    def triage_error(self, app_name: str, level: str, sanitized_text: str) -> Optional[str]:
+    def triage_error(
+        self,
+        app_name: str,
+        level: str,
+        sanitized_text: str,
+        context_header: str = "",
+        reason: str = "",
+    ) -> Optional[str]:
         """Return short diagnosis for an error alert or None on failure."""
 
     @abstractmethod
@@ -203,13 +502,26 @@ class AIProvider(ABC):
 
     @abstractmethod
     def analyze_anomaly(
-        self, app_name: str, service_name: str, anomaly_type: str, summary_text: str
+        self,
+        app_name: str,
+        service_name: str,
+        anomaly_type: str,
+        summary_text: str,
+        level: str = "WARNING",
+        context_header: str = "",
     ) -> Optional[str]:
         """Return short diagnosis for a behavioral anomaly or None on failure."""
 
 
 class NullAIProvider(AIProvider):
-    def triage_error(self, app_name: str, level: str, sanitized_text: str) -> Optional[str]:
+    def triage_error(
+        self,
+        app_name: str,
+        level: str,
+        sanitized_text: str,
+        context_header: str = "",
+        reason: str = "",
+    ) -> Optional[str]:
         return None
 
     def parse_rule_command(self, alert_text: str, user_reply: str) -> Optional[dict]:
@@ -219,13 +531,21 @@ class NullAIProvider(AIProvider):
         return None
 
     def analyze_anomaly(
-        self, app_name: str, service_name: str, anomaly_type: str, summary_text: str
+        self,
+        app_name: str,
+        service_name: str,
+        anomaly_type: str,
+        summary_text: str,
+        level: str = "WARNING",
+        context_header: str = "",
     ) -> Optional[str]:
         return None
 
 
 class CscTrackerAIProvider(AIProvider):
     """Default AI provider integrating with CscTrackerIA (/analyze)."""
+
+    prompt_version: str = PROMPT_VERSION
 
     def __init__(
         self,
@@ -240,7 +560,13 @@ class CscTrackerAIProvider(AIProvider):
         self.language = normalize_language(language)
 
     def _call_analyze(
-        self, prompt: str, input_text: str, return_json: bool, task: str
+        self,
+        prompt: str,
+        input_text: str,
+        return_json: bool,
+        task: str,
+        model: str = "lite",
+        thinking_level: str = "minimal",
     ) -> Any:
         if not self.url:
             return None
@@ -250,8 +576,8 @@ class CscTrackerAIProvider(AIProvider):
         payload = {
             "prompt": prompt,
             "input_text": input_text[:4800],
-            "model": "lite",
-            "thinking_level": "minimal",
+            "model": model,
+            "thinking_level": thinking_level,
             "return_json": return_json,
             "task": task,
         }
@@ -272,17 +598,32 @@ class CscTrackerAIProvider(AIProvider):
             _stderr(f"Erro ao chamar IA ({task}): {exc}")
         return None
 
-    def triage_error(self, app_name: str, level: str, sanitized_text: str) -> Optional[str]:
+    def triage_error(
+        self,
+        app_name: str,
+        level: str,
+        sanitized_text: str,
+        context_header: str = "",
+        reason: str = "",
+    ) -> Optional[str]:
         en = is_english(self.language)
+        model, thinking_level = resolve_ai_routing(level=level, reason=reason)
+        pruned = prune_stacktrace_for_ai(sanitized_text)
+        parts = [
+            f"App: {app_name} | Level: {level}"
+            if en
+            else f"App: {app_name} | Nível: {level}"
+        ]
+        if context_header and context_header.strip():
+            parts.append(context_header.strip())
+        parts.append(pruned)
         raw = self._call_analyze(
             prompt=_TRIAGE_PROMPT_EN if en else _TRIAGE_PROMPT,
-            input_text=(
-                f"App: {app_name} | Level: {level}\n{sanitized_text}"
-                if en
-                else f"App: {app_name} | Nível: {level}\n{sanitized_text}"
-            ),
+            input_text="\n".join(parts)[:2400],
             return_json=False,
             task="Log error triage" if en else "Triagem de erros de logs",
+            model=model,
+            thinking_level=thinking_level,
         )
         if isinstance(raw, str) and raw.strip():
             return raw.strip()
@@ -305,6 +646,8 @@ class CscTrackerAIProvider(AIProvider):
             input_text=input_text,
             return_json=True,
             task="Log alert rule parsing" if en else "Interpretação de regras de alerta de logs",
+            model="lite",
+            thinking_level="minimal",
         )
         return validate_rule_payload(raw)
 
@@ -320,26 +663,42 @@ class CscTrackerAIProvider(AIProvider):
             input_text=input_text,
             return_json=False,
             task="Log monitoring chat" if en else "Chat de monitoramento de logs",
+            model="lite",
+            thinking_level="minimal",
         )
         if isinstance(raw, str) and raw.strip():
             return raw.strip()
         return None
 
     def analyze_anomaly(
-        self, app_name: str, service_name: str, anomaly_type: str, summary_text: str
+        self,
+        app_name: str,
+        service_name: str,
+        anomaly_type: str,
+        summary_text: str,
+        level: str = "WARNING",
+        context_header: str = "",
     ) -> Optional[str]:
         en = is_english(self.language)
         svc = (service_name or app_name).strip()
-        input_text = (
-            f"App: {app_name} | Service: {svc} | Type: {anomaly_type}\n{summary_text[:2500]}"
-            if en
-            else f"App: {app_name} | Serviço: {svc} | Tipo: {anomaly_type}\n{summary_text[:2500]}"
+        model, thinking_level = resolve_ai_routing(
+            level=level, anomaly_type=anomaly_type
         )
+        parts = [
+            f"App: {app_name} | Service: {svc} | Type: {anomaly_type} | Level: {level}"
+            if en
+            else f"App: {app_name} | Serviço: {svc} | Tipo: {anomaly_type} | Nível: {level}"
+        ]
+        if context_header and context_header.strip():
+            parts.append(context_header.strip())
+        parts.append(summary_text[:1500])
         raw = self._call_analyze(
             prompt=_ANOMALY_PROMPT_EN if en else _ANOMALY_PROMPT,
-            input_text=input_text,
+            input_text="\n".join(parts)[:2400],
             return_json=False,
             task="Log anomaly analysis" if en else "Análise de anomalias de logs",
+            model=model,
+            thinking_level=thinking_level,
         )
         if isinstance(raw, str) and raw.strip():
             return raw.strip()

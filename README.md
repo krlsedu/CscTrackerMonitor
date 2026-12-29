@@ -304,6 +304,7 @@ Evaluated periodically (`ANOMALY_CHECK_INTERVAL_SECONDS=60`) over `ANOMALY_WINDO
 
 - Set `AI_PROVIDER=none` (and `AI_ENABLED=false`) to run with zero AI dependencies.
 - Set `AI_PROVIDER=csctracker` to connect to an external `/analyze` gateway, or implement your own provider by subclassing `AIProvider` in [`monitor/ai_provider.py`](monitor/ai_provider.py) (see [`CONTRIBUTING.md`](CONTRIBUTING.md#implementing-a-new-aiprovider)).
+- **Cost-Efficient SRE Triage & Versioned Cache:** Before calling AI, stacktraces are pruned to the exception, final message, and last 3–5 application frames (stripping framework noise), enriched with a compact SQLite operational header (`host`, `service`, `first_seen`, `24h` vs. total count, `restarts_15m`, and `±2m` co-occurring host errors/anomalies), and routed by severity (`lite`/`minimal` for `WARNING`, `ERROR`, `first_seen_noise`, and rule/chat parsing; `flash`/`low` for `CRITICAL` on the main channel, `http_5xx_spike`, `http_volume_drop_severe`, and `crash_loop`). Summaries are cached in SQLite with `ai_prompt_version` (`PROMPT_VERSION`) for automatic lazy re-evaluation when prompts evolve without wiping fingerprint history.
 - **Anti-Loop Protection:** `AlertEngine.is_ai_allowed_for_app` automatically skips AI triage for logs emitted by AI services (`CscTrackerIA`, `CscTrackerAI`, `CscTrackerAiCore`, `AiProcessor`) and `CscTrackerMonitor` itself, preventing recursive AI-error loops.
 
 ---

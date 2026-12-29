@@ -1,16 +1,16 @@
 from collections import OrderedDict, deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import html
 import math
 import re
 import sys
 import threading
 import time
-from typing import Dict, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 import requests
 
-from monitor.ai_provider import AIProvider
+from monitor.ai_provider import AIProvider, PROMPT_VERSION
 from monitor.config import MonitorConfig
 from monitor.i18n import is_english
 from monitor.metrics import MonitorMetrics
@@ -79,6 +79,7 @@ class AlertEngine:
         metrics: Optional[MonitorMetrics] = None,
         async_dispatch: bool = True,
         seen_max_size: int = 4096,
+        get_recent_anomalies: Optional[Callable[[], List[dict]]] = None,
     ):
         self.config = config
         self.storage = storage
@@ -86,19 +87,179 @@ class AlertEngine:
         self.metrics = metrics
         self.async_dispatch = async_dispatch
         self.seen_max_size = max(1, seen_max_size)
+        self._get_recent_anomalies = get_recent_anomalies
 
         self._lock = threading.Lock()
         self._seen_fingerprints: OrderedDict[Tuple[str, str, str, str], float] = OrderedDict()
         self._known_fingerprints: Set[Tuple[str, str, str, str]] = set()
         self._occurrences: Dict[Tuple[str, str, str, str], deque] = {}
         self._cooldown_until: Dict[Tuple[str, str, str, str], float] = {}
-        self._ai_summaries: Dict[Tuple[str, str, str, str], str] = {}
+        self._ai_summaries: Dict[Tuple[str, str, str, str], Tuple[str, str]] = {}
         self._service_sent_mono: Dict[Tuple[str, str], deque] = {}
         self._global_sent_mono: deque = deque()
         self._storm_notice_until: Dict[Tuple[str, str], float] = {}
         self._noise_sent_mono: deque = deque()
         self._dispatch_semaphore = threading.Semaphore(6)
         self.hydrate_seen_fingerprints()
+
+    def set_recent_anomalies_provider(
+        self, provider: Optional[Callable[[], List[dict]]]
+    ) -> None:
+        self._get_recent_anomalies = provider
+
+    def _resolve_prompt_version(self) -> str:
+        ver = getattr(self.ai_provider, "prompt_version", None)
+        return ver.strip() if isinstance(ver, str) and ver.strip() else PROMPT_VERSION
+
+    @staticmethod
+    def _parse_iso_utc(raw: Optional[str]) -> Optional[datetime]:
+        if not raw or not isinstance(raw, str):
+            return None
+        cleaned = raw.strip()
+        if not cleaned:
+            return None
+        if cleaned.endswith("Z"):
+            cleaned = cleaned[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(cleaned)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+
+    def _build_operational_context_header(
+        self,
+        host: str,
+        app_name: str,
+        service_name: str,
+        fingerprint: str,
+        now_utc: Optional[datetime] = None,
+    ) -> str:
+        ts = now_utc or datetime.now(timezone.utc)
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        else:
+            ts = ts.astimezone(timezone.utc)
+
+        ctx: dict = {}
+        if hasattr(self.storage, "get_operational_context"):
+            try:
+                ctx = self.storage.get_operational_context(
+                    host_name=host,
+                    app_name=app_name,
+                    service_name=service_name,
+                    fingerprint=fingerprint,
+                    now_utc=ts,
+                )
+            except Exception as exc:
+                _stderr(f"Falha ao montar contexto operacional: {exc}")
+
+        first_seen = ctx.get("first_seen") or ts.strftime("%Y-%m-%dT%H:%M:%SZ")
+        win_24h = int(ctx.get("window_count_24h", 0) or 0)
+        total_cnt = int(ctx.get("total_count", 0) or 0)
+        restarts_15m = int(ctx.get("restarts_15m", 0) or 0)
+        co_errors = ctx.get("co_occurring_errors") or []
+
+        co_anomalies: List[str] = []
+        if callable(self._get_recent_anomalies):
+            try:
+                anoms = self._get_recent_anomalies() or []
+            except Exception:
+                anoms = []
+            win_delta = timedelta(minutes=2)
+            for item in anoms:
+                if not isinstance(item, dict):
+                    continue
+                if str(item.get("host_name") or "").strip().lower() != host.lower():
+                    continue
+                if str(item.get("fingerprint") or "").strip() == fingerprint:
+                    continue
+                a_ts = self._parse_iso_utc(item.get("ts"))
+                if a_ts is None or abs(ts - a_ts) > win_delta:
+                    continue
+                a_svc = str(item.get("service_name") or item.get("app_name") or "").strip()
+                a_type = str(item.get("type") or "").strip()
+                a_lvl = str(item.get("level") or "").strip()
+                if a_svc and a_type:
+                    co_anomalies.append(f"{a_svc}/{a_type} [{a_lvl}]")
+                if len(co_anomalies) >= 3:
+                    break
+
+        en = is_english(self.config.language)
+        if en:
+            lines = [
+                f"Context: host={host} | svc={service_name} | first_seen={first_seen} "
+                f"| count_24h={win_24h} | count_total={total_cnt} | restarts_15m={restarts_15m}"
+            ]
+        else:
+            lines = [
+                f"Contexto: host={host} | svc={service_name} | first_seen={first_seen} "
+                f"| count_24h={win_24h} | count_total={total_cnt} | restarts_15m={restarts_15m}"
+            ]
+
+        if co_errors:
+            err_parts = []
+            for err in co_errors[:4]:
+                e_svc = str(err.get("service_name") or err.get("app_name") or "").strip()
+                e_lvl = str(err.get("level") or "ERROR").strip()
+                e_head = sanitize_sensitive_data(str(err.get("sample_head") or "")).strip()[:55]
+                err_parts.append(
+                    f"{e_svc}[{e_lvl}]: {e_head}" if e_head else f"{e_svc}[{e_lvl}]"
+                )
+            lbl = "Co-occurring host errors (±2m)" if en else "Erros simultâneos no host (±2m)"
+            lines.append(f"{lbl}: " + "; ".join(err_parts))
+        if co_anomalies:
+            lbl = "Co-occurring host anomalies (±2m)" if en else "Anomalias simultâneas no host (±2m)"
+            lines.append(f"{lbl}: " + "; ".join(co_anomalies))
+        if not co_errors and not co_anomalies:
+            lbl = "Host correlation (±2m)" if en else "Correlação no host (±2m)"
+            none_txt = "none" if en else "nenhuma"
+            lines.append(f"{lbl}: {none_txt}")
+
+        return "\n".join(lines)
+
+    def _invoke_triage_error(
+        self,
+        app_name: str,
+        level: str,
+        sanitized_body: str,
+        context_header: str,
+        reason: str,
+    ) -> Optional[str]:
+        try:
+            return self.ai_provider.triage_error(
+                app_name,
+                level,
+                sanitized_body,
+                context_header=context_header,
+                reason=reason,
+            )
+        except TypeError:
+            return self.ai_provider.triage_error(app_name, level, sanitized_body)
+
+    def _invoke_analyze_anomaly(
+        self,
+        app_name: str,
+        service_name: str,
+        anomaly_type: str,
+        sanitized_body: str,
+        level: str,
+        context_header: str,
+    ) -> Optional[str]:
+        try:
+            return self.ai_provider.analyze_anomaly(
+                app_name,
+                service_name,
+                anomaly_type,
+                sanitized_body,
+                level=level,
+                context_header=context_header,
+            )
+        except TypeError:
+            return self.ai_provider.analyze_anomaly(
+                app_name, service_name, anomaly_type, sanitized_body
+            )
 
     @property
     def telegram_enabled(self) -> bool:
@@ -422,26 +583,53 @@ class AlertEngine:
         host_name: str = "",
         target_chat_id: Optional[str] = None,
         allow_ai: bool = True,
+        now_utc: Optional[datetime] = None,
     ) -> None:
         host = (host_name or self.config.host_name or "VPS").strip()
         key = (host, app_name, service_name, fingerprint)
+        prompt_version = self._resolve_prompt_version()
         with self._lock:
-            ai_summary = self._ai_summaries.get(key)
+            cached = self._ai_summaries.get(key)
+        ai_summary = (
+            cached[0] if cached is not None and cached[1] == prompt_version else None
+        )
         if ai_summary is None:
             ai_summary = self.storage.get_error_ai_summary(
-                fingerprint, app_name, service_name=service_name, host_name=host
+                fingerprint,
+                app_name,
+                service_name=service_name,
+                host_name=host,
+                expected_prompt_version=prompt_version,
             )
             if ai_summary:
                 with self._lock:
-                    self._ai_summaries[key] = ai_summary
+                    self._ai_summaries[key] = (ai_summary, prompt_version)
         if ai_summary is None and allow_ai and self.is_ai_allowed_for_app(app_name, service_name):
-            ai_summary = self.ai_provider.triage_error(app_name, level, sanitized_body)
+            context_header = self._build_operational_context_header(
+                host=host,
+                app_name=app_name,
+                service_name=service_name,
+                fingerprint=fingerprint,
+                now_utc=now_utc,
+            )
+            ai_summary = self._invoke_triage_error(
+                app_name=app_name,
+                level=level,
+                sanitized_body=sanitized_body,
+                context_header=context_header,
+                reason=reason,
+            )
             if ai_summary:
                 ai_summary = sanitize_sensitive_data(ai_summary)
                 with self._lock:
-                    self._ai_summaries[key] = ai_summary
+                    self._ai_summaries[key] = (ai_summary, prompt_version)
                 self.storage.update_error_ai_summary(
-                    fingerprint, app_name, ai_summary, service_name=service_name, host_name=host
+                    fingerprint,
+                    app_name,
+                    ai_summary,
+                    service_name=service_name,
+                    host_name=host,
+                    prompt_version=prompt_version,
                 )
 
         msg = self.format_telegram_message(
@@ -520,6 +708,7 @@ class AlertEngine:
             return False
 
         sanitized_body = sanitize_sensitive_data(raw_message)
+        ts_utc = now_utc or datetime.now(timezone.utc)
 
         if route == "noise":
             if not self.noise_telegram_enabled or not self._consume_noise_rate_limit(mono):
@@ -538,6 +727,7 @@ class AlertEngine:
                     host_name=host,
                     target_chat_id=self.config.telegram_noise_chat_id,
                     allow_ai=self.config.noise_ai_enabled,
+                    now_utc=ts_utc,
                 ),
             )
 
@@ -562,6 +752,7 @@ class AlertEngine:
                     host_name=host,
                     target_chat_id=self.config.telegram_chat_id,
                     allow_ai=True,
+                    now_utc=ts_utc,
                 ),
             )
 
@@ -629,6 +820,7 @@ class AlertEngine:
                     host_name=host,
                     target_chat_id=self.config.telegram_noise_chat_id,
                     allow_ai=self.config.noise_ai_enabled,
+                    now_utc=ts_utc,
                 ),
             ):
                 dispatched = True
@@ -704,28 +896,54 @@ class AlertEngine:
         host_name: str = "",
         target_chat_id: Optional[str] = None,
         allow_ai: bool = True,
+        now_utc: Optional[datetime] = None,
     ) -> None:
         host = (host_name or self.config.host_name or "VPS").strip()
         key = (host, app_name, service_name, fingerprint)
+        prompt_version = self._resolve_prompt_version()
         with self._lock:
-            ai_summary = self._ai_summaries.get(key)
+            cached = self._ai_summaries.get(key)
+        ai_summary = (
+            cached[0] if cached is not None and cached[1] == prompt_version else None
+        )
         if ai_summary is None:
             ai_summary = self.storage.get_error_ai_summary(
-                fingerprint, app_name, service_name=service_name, host_name=host
+                fingerprint,
+                app_name,
+                service_name=service_name,
+                host_name=host,
+                expected_prompt_version=prompt_version,
             )
             if ai_summary:
                 with self._lock:
-                    self._ai_summaries[key] = ai_summary
+                    self._ai_summaries[key] = (ai_summary, prompt_version)
         if ai_summary is None and allow_ai and self.is_ai_allowed_for_app(app_name, service_name):
-            ai_summary = self.ai_provider.analyze_anomaly(
-                app_name, service_name, anomaly_type, sanitized_body
+            context_header = self._build_operational_context_header(
+                host=host,
+                app_name=app_name,
+                service_name=service_name,
+                fingerprint=fingerprint,
+                now_utc=now_utc,
+            )
+            ai_summary = self._invoke_analyze_anomaly(
+                app_name=app_name,
+                service_name=service_name,
+                anomaly_type=anomaly_type,
+                sanitized_body=sanitized_body,
+                level=level,
+                context_header=context_header,
             )
             if ai_summary:
                 ai_summary = sanitize_sensitive_data(ai_summary)
                 with self._lock:
-                    self._ai_summaries[key] = ai_summary
+                    self._ai_summaries[key] = (ai_summary, prompt_version)
                 self.storage.update_error_ai_summary(
-                    fingerprint, app_name, ai_summary, service_name=service_name, host_name=host
+                    fingerprint,
+                    app_name,
+                    ai_summary,
+                    service_name=service_name,
+                    host_name=host,
+                    prompt_version=prompt_version,
                 )
 
         msg = self.format_anomaly_telegram_message(
@@ -821,5 +1039,6 @@ class AlertEngine:
                 host_name=host,
                 target_chat_id=target_chat_id,
                 allow_ai=allow_ai,
+                now_utc=ts_utc,
             ),
         )
